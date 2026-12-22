@@ -9,13 +9,14 @@ import zipfile
 import threading
 import random
 import re
+from urllib.parse import urlparse
 from flask import Flask, request, jsonify, send_from_directory, render_template_string
 from flask_socketio import SocketIO, emit
 import qrcode
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = 'neon-ultimate-vault-v5'
+app.config['SECRET_KEY'] = 'neon-ultimate-vault-v6'
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
 
 app.config['MAX_CONTENT_LENGTH'] = 1000 * 1024 * 1024  # 1GB Max
@@ -59,14 +60,13 @@ FILES_FOR_LAPTOP = {}
 SEND_PIN = ""
 FILES_FOR_PHONE = {}
 TEMP_SHARE_LINKS = []
-TEMP_SHARE_NOTE = ""
 TEMP_SHARE_TIMESTAMP = 0
 
 CONNECTED_DEVICES = {}
 
 # ================= BACKGROUND THREAD (SELF-DESTRUCT FOR TEMP ONLY) =================
 def auto_destruct_worker():
-    global TEMP_SHARE_LINKS, TEMP_SHARE_NOTE, TEMP_SHARE_TIMESTAMP
+    global TEMP_SHARE_LINKS, TEMP_SHARE_TIMESTAMP
     while True:
         time.sleep(5)
         current_time = time.time()
@@ -100,7 +100,6 @@ def auto_destruct_worker():
 
         if TEMP_SHARE_TIMESTAMP > 0 and (current_time - TEMP_SHARE_TIMESTAMP > 60):
             TEMP_SHARE_LINKS = []
-            TEMP_SHARE_NOTE = ""
             TEMP_SHARE_TIMESTAMP = 0
             phone_changed = True
 
@@ -128,6 +127,14 @@ def parse_links(raw_links):
         cleaned.append(item)
     return cleaned
 
+def auto_vault_label(files, links):
+    if files:
+        return files[0] if len(files) == 1 else f"{files[0]} (+{len(files)-1})"
+    if links:
+        domain = urlparse(links[0]).netloc or links[0]
+        return domain if len(links) == 1 else f"{domain} (+{len(links)-1})"
+    return "Permanent Drop"
+
 @app.after_request
 def add_header(response):
     response.headers['Access-Control-Allow-Origin'] = '*'
@@ -143,7 +150,6 @@ def generate_qr_base64(url, action='share', high_contrast=False):
     qr.add_data(url)
     qr.make(fit=True)
     if high_contrast:
-        # Clean dark-on-white QR for ultra-fast scanning inside fancy Canvas frames
         img = qr.make_image(fill_color="#0b0b18", back_color="#ffffff")
     else:
         fill_color = "#00f3ff" if action == 'receive' else "#ff6600"
@@ -174,7 +180,6 @@ def permanent_vault_view(vault_id):
     if not vault:
         return render_template_string(HTML_TEMPLATE, mode='vault_not_found'), 404
 
-    # Verify files still exist on disk
     vault_dir = os.path.join(PERMANENT_FOLDER, vault_id)
     existing_files = [
         f for f in vault.get('files', [])
@@ -199,7 +204,7 @@ def verify_pin():
 
 @app.route('/api/qr/<action>')
 def get_qr(action):
-    global RECEIVE_PIN, SEND_PIN, TEMP_SHARE_LINKS, TEMP_SHARE_NOTE, TEMP_SHARE_TIMESTAMP
+    global RECEIVE_PIN, SEND_PIN, TEMP_SHARE_LINKS, TEMP_SHARE_TIMESTAMP
     reset = request.args.get('reset')
 
     if reset == '1':
@@ -211,7 +216,6 @@ def get_qr(action):
             SEND_PIN = str(random.randint(1000, 9999))
             FILES_FOR_PHONE.clear()
             TEMP_SHARE_LINKS = []
-            TEMP_SHARE_NOTE = ""
             TEMP_SHARE_TIMESTAMP = 0
 
     current_pin = RECEIVE_PIN if action == 'receive' else SEND_PIN
@@ -265,22 +269,25 @@ def handle_upload():
 
 @app.route('/api/share_to_phone', methods=['POST'])
 def share_to_phone():
-    # LAPTOP -> PHONE (Supports One-Time Temp + Permanent Fixed QR + Files + Links + Notes)
+    # LAPTOP -> PHONE (File OR Link, One-Time OR Permanent)
     try:
-        global SEND_PIN, TEMP_SHARE_LINKS, TEMP_SHARE_NOTE, TEMP_SHARE_TIMESTAMP
+        global SEND_PIN, TEMP_SHARE_LINKS, TEMP_SHARE_TIMESTAMP
 
         share_mode = request.form.get('mode', 'temp').strip().lower()
-        title = request.form.get('title', '').strip() or ('Permanent Drop' if share_mode == 'permanent' else 'Quick Transfer')
-        links = parse_links(request.form.get('links', ''))
-        note = request.form.get('note', '').strip()
-        files = [f for f in request.files.getlist('files') if f and f.filename]
+        content_type = request.form.get('content_type', 'file').strip().lower()
+        caption = request.form.get('caption', '').strip()
 
-        if not files and not links and not note:
-            return jsonify({'status': 'error', 'msg': 'Please add at least one file, link, or note!'}), 400
+        files = [f for f in request.files.getlist('files') if f and f.filename] if content_type == 'file' else []
+        links = parse_links(request.form.get('links', '')) if content_type == 'link' else []
+
+        if content_type == 'file' and not files:
+            return jsonify({'status': 'error', 'msg': 'Please select or drop at least one file!'}), 400
+        if content_type == 'link' and not links:
+            return jsonify({'status': 'error', 'msg': 'Please paste at least one valid link!'}), 400
 
         host_url = request.host_url.rstrip('/')
 
-        # -------- PERMANENT QR MODE (FIXED CONTENT FOREVER) --------
+        # -------- PERMANENT QR MODE --------
         if share_mode == 'permanent':
             vault_id = uuid.uuid4().hex[:8]
             vault_dir = os.path.join(PERMANENT_FOLDER, vault_id)
@@ -297,12 +304,14 @@ def share_to_phone():
                 file.save(dest_path)
                 saved_files.append(safe_name)
 
+            display_title = caption if caption else auto_vault_label(saved_files, links)
             db = load_perm_db()
             db[vault_id] = {
                 'id': vault_id,
-                'title': title,
+                'title': display_title,
+                'caption': caption,
+                'content_type': content_type,
                 'links': links,
-                'note': note,
                 'files': saved_files,
                 'created_at': int(time.time())
             }
@@ -315,13 +324,13 @@ def share_to_phone():
                 'status': 'success',
                 'mode': 'permanent',
                 'vault_id': vault_id,
-                'title': title,
+                'caption': caption,
                 'url': url,
                 'pin': None,
                 'qr': qr_b64
             })
 
-        # -------- ONE-TIME TEMP MODE (PIN + 60s AUTO-DESTRUCT) --------
+        # -------- ONE-TIME TEMP MODE --------
         for filepath in list(FILES_FOR_PHONE.keys()):
             if os.path.exists(filepath):
                 try:
@@ -342,8 +351,7 @@ def share_to_phone():
             FILES_FOR_PHONE[save_path] = now
 
         TEMP_SHARE_LINKS = links
-        TEMP_SHARE_NOTE = note
-        TEMP_SHARE_TIMESTAMP = now if (links or note) else 0
+        TEMP_SHARE_TIMESTAMP = now if links else 0
 
         SEND_PIN = str(random.randint(1000, 9999))
         url = f"{host_url}/auth?token={SESSION_TOKEN}&action=share"
@@ -352,7 +360,7 @@ def share_to_phone():
         return jsonify({
             'status': 'success',
             'mode': 'temp',
-            'title': title,
+            'caption': caption,
             'url': url,
             'pin': SEND_PIN,
             'qr': qr_b64
@@ -371,8 +379,7 @@ def list_shared():
     files = [os.path.basename(f) for f in FILES_FOR_PHONE.keys() if os.path.exists(f)]
     return jsonify({
         'files': files,
-        'links': TEMP_SHARE_LINKS,
-        'note': TEMP_SHARE_NOTE
+        'links': TEMP_SHARE_LINKS
     })
 
 @app.route('/api/list_permanent')
@@ -387,7 +394,6 @@ def list_permanent():
             'title': v.get('title', 'Permanent Drop'),
             'file_count': len(v.get('files', [])),
             'link_count': len(v.get('links', [])),
-            'has_note': bool(v.get('note')),
             'created_at': v.get('created_at', 0),
             'url': url
         })
@@ -405,7 +411,7 @@ def get_permanent_qr(vault_id):
         'status': 'success',
         'mode': 'permanent',
         'vault_id': vault_id,
-        'title': vault.get('title', 'Permanent Drop'),
+        'caption': vault.get('caption', ''),
         'url': url,
         'qr': generate_qr_base64(url, 'permanent', high_contrast=True)
     })
@@ -468,13 +474,13 @@ HTML_TEMPLATE = r"""
         body {
             background-color: var(--bg);
             color: var(--text);
-            padding: 15px;
+            padding: 14px;
             display: flex;
             justify-content: center;
             align-items: center;
             min-height: 100vh;
             background-image:
-                radial-gradient(circle at center, rgba(157, 0, 255, 0.15) 0%, transparent 60%),
+                radial-gradient(circle at center, rgba(157, 0, 255, 0.14) 0%, transparent 60%),
                 linear-gradient(rgba(0, 243, 255, 0.05) 1px, transparent 1px),
                 linear-gradient(90deg, rgba(0, 243, 255, 0.05) 1px, transparent 1px);
             background-size: 100% 100%, 40px 40px, 40px 40px;
@@ -487,17 +493,17 @@ HTML_TEMPLATE = r"""
 
         .box {
             background: linear-gradient(145deg, rgba(15,15,25,0.96), rgba(6,6,16,0.96));
-            padding: 22px;
-            border-radius: 16px;
+            padding: 18px;
+            border-radius: 15px;
             border: 1px solid rgba(255,255,255,0.07);
-            box-shadow: 0 10px 40px rgba(0,0,0,0.7);
+            box-shadow: 0 10px 35px rgba(0,0,0,0.7);
             position: relative;
         }
-        .box-cyan { border-top: 3px solid var(--cyan); box-shadow: 0 -5px 25px rgba(0,243,255,0.2); }
-        .box-pink { border-top: 3px solid var(--pink); box-shadow: 0 -5px 25px rgba(255,0,127,0.2); }
-        .box-orange { border-top: 3px solid var(--orange); box-shadow: 0 -5px 25px rgba(255,102,0,0.2); }
-        .box-purple { border-top: 3px solid var(--purple); box-shadow: 0 -5px 25px rgba(157,0,255,0.2); overflow: hidden; }
-        .box-green { border-top: 3px solid var(--green); box-shadow: 0 -5px 25px rgba(0,255,102,0.2); }
+        .box-cyan { border-top: 3px solid var(--cyan); box-shadow: 0 -4px 20px rgba(0,243,255,0.18); }
+        .box-pink { border-top: 3px solid var(--pink); box-shadow: 0 -4px 20px rgba(255,0,127,0.18); }
+        .box-orange { border-top: 3px solid var(--orange); box-shadow: 0 -4px 20px rgba(255,102,0,0.18); }
+        .box-purple { border-top: 3px solid var(--purple); box-shadow: 0 -4px 20px rgba(157,0,255,0.18); overflow: hidden; }
+        .box-green { border-top: 3px solid var(--green); box-shadow: 0 -4px 20px rgba(0,255,102,0.18); }
 
         .radar-scan-line {
             position: absolute;
@@ -510,47 +516,47 @@ HTML_TEMPLATE = r"""
         }
         @keyframes scanRadar { 0% { top: -10%; opacity: 0; } 10% { opacity: 1; } 90% { opacity: 1; } 100% { top: 110%; opacity: 0; } }
 
-        .grid-container { display: grid; grid-template-columns: 1fr 1fr; gap: 25px; max-width: 1100px; width: 100%; position: relative; z-index: 1; }
-        h2 { margin-bottom: 14px; font-size: 1.15rem; text-transform: uppercase; letter-spacing: 1px; text-shadow: 0 0 10px currentColor; position: relative; z-index: 2; }
-        .pin-display { font-size: 3.2rem; letter-spacing: 14px; text-align: center; font-weight: 900; color: var(--text); text-shadow: 0 0 20px currentColor; margin: 12px 0; }
+        .grid-container { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; max-width: 960px; width: 100%; position: relative; z-index: 1; align-items: start; }
+        h2 { margin-bottom: 12px; font-size: 1.02rem; text-transform: uppercase; letter-spacing: 1px; text-shadow: 0 0 10px currentColor; position: relative; z-index: 2; }
+        .pin-display { font-size: 2.5rem; letter-spacing: 12px; text-align: center; font-weight: 900; color: var(--text); text-shadow: 0 0 18px currentColor; margin: 6px 0; }
 
         .btn {
             background: linear-gradient(45deg, var(--purple), var(--pink));
             color: var(--text);
-            padding: 14px;
+            padding: 12px;
             border: none;
             border-radius: 10px;
             cursor: pointer;
             transition: 0.25s;
             width: 100%;
             text-transform: uppercase;
-            font-weight: bold;
-            font-size: 1.05rem;
+            font-weight: 800;
+            font-size: 0.95rem;
             letter-spacing: 0.5px;
         }
-        .btn:hover { filter: brightness(1.18); transform: scale(1.015); }
+        .btn:hover { filter: brightness(1.16); transform: scale(1.01); }
 
         .btn-action {
             color: #000;
             border: none;
-            padding: 8px 14px;
+            padding: 7px 12px;
             border-radius: 7px;
             font-weight: bold;
             cursor: pointer;
             text-decoration: none;
-            font-size: 0.85rem;
+            font-size: 0.8rem;
             text-align: center;
             display: inline-block;
             transition: 0.2s;
         }
-        .btn-view { background: var(--cyan); box-shadow: 0 0 10px rgba(0,243,255,0.5); }
-        .btn-down { background: var(--green); box-shadow: 0 0 10px rgba(0,255,102,0.5); }
-        .btn-del  { background: #ff3b5c; color: #fff; box-shadow: 0 0 10px rgba(255,59,92,0.4); }
-        .btn-action:hover { background: #fff; color: #000; box-shadow: 0 0 15px #fff; transform: scale(1.05); }
+        .btn-view { background: var(--cyan); box-shadow: 0 0 10px rgba(0,243,255,0.4); }
+        .btn-down { background: var(--green); box-shadow: 0 0 10px rgba(0,255,102,0.4); }
+        .btn-del  { background: #ff3b5c; color: #fff; box-shadow: 0 0 10px rgba(255,59,92,0.35); }
+        .btn-action:hover { background: #fff; color: #000; box-shadow: 0 0 12px #fff; transform: scale(1.04); }
 
-        .home-container { display: flex; gap: 50px; justify-content: center; align-items: center; flex-wrap: wrap; }
+        .home-container { display: flex; gap: 45px; justify-content: center; align-items: center; flex-wrap: wrap; }
         .big-circle {
-            width: 250px; height: 250px; border-radius: 50%;
+            width: 240px; height: 240px; border-radius: 50%;
             display: flex; flex-direction: column; justify-content: center; align-items: center;
             cursor: pointer; transition: 0.4s;
             background: rgba(10,10,15,0.85);
@@ -558,53 +564,59 @@ HTML_TEMPLATE = r"""
             box-shadow: 0 0 30px rgba(0,0,0,0.5);
             backdrop-filter: blur(5px);
         }
-        .big-circle h1 { font-size: 5rem; margin-bottom: 10px; text-shadow: 0 0 20px currentColor; }
-        .big-circle h2 { font-size: 1.8rem; font-weight: 900; text-shadow: 0 0 10px currentColor; color: #fff; }
-        .circle-receive:hover { border-color: var(--cyan); box-shadow: 0 0 50px var(--cyan); transform: scale(1.05); }
+        .big-circle h1 { font-size: 4.5rem; margin-bottom: 8px; text-shadow: 0 0 20px currentColor; }
+        .big-circle h2 { font-size: 1.65rem; font-weight: 900; text-shadow: 0 0 10px currentColor; color: #fff; }
+        .circle-receive:hover { border-color: var(--cyan); box-shadow: 0 0 45px var(--cyan); transform: scale(1.05); }
         .circle-receive:hover h2 { color: var(--cyan); }
-        .circle-send:hover { border-color: var(--orange); box-shadow: 0 0 50px var(--orange); transform: scale(1.05); }
+        .circle-send:hover { border-color: var(--orange); box-shadow: 0 0 45px var(--orange); transform: scale(1.05); }
         .circle-send:hover h2 { color: var(--orange); }
 
-        /* MODE TOGGLE PILLS */
-        .mode-switch {
+        /* MODE & CONTENT SWITCHERS */
+        .switch-row {
             display: grid;
             grid-template-columns: 1fr 1fr;
-            gap: 10px;
+            gap: 8px;
             background: rgba(0,0,0,0.55);
-            padding: 6px;
-            border-radius: 12px;
+            padding: 5px;
+            border-radius: 10px;
             border: 1px solid rgba(255,255,255,0.08);
-            margin-bottom: 16px;
+            margin-bottom: 12px;
         }
-        .mode-btn {
-            padding: 12px 10px;
-            border: 2px solid transparent;
-            border-radius: 9px;
+        .mode-btn, .tab-btn {
+            padding: 9px 8px;
+            border: 1.5px solid transparent;
+            border-radius: 8px;
             background: transparent;
-            color: #aaa;
+            color: #999;
             font-weight: 800;
             cursor: pointer;
-            transition: 0.25s;
-            font-size: 0.9rem;
+            transition: 0.2s;
+            font-size: 0.82rem;
         }
         .mode-btn.active-temp {
-            background: rgba(255,102,0,0.18);
+            background: rgba(255,102,0,0.16);
             border-color: var(--orange);
             color: var(--orange);
-            box-shadow: 0 0 15px rgba(255,102,0,0.3);
+            box-shadow: 0 0 12px rgba(255,102,0,0.25);
         }
         .mode-btn.active-perm {
-            background: rgba(0,255,102,0.15);
+            background: rgba(0,255,102,0.14);
             border-color: var(--green);
             color: var(--green);
-            box-shadow: 0 0 15px rgba(0,255,102,0.3);
+            box-shadow: 0 0 12px rgba(0,255,102,0.25);
+        }
+        .tab-btn.active-tab {
+            background: rgba(0,243,255,0.14);
+            border-color: var(--cyan);
+            color: var(--cyan);
+            box-shadow: 0 0 12px rgba(0,243,255,0.22);
         }
 
-        /* DROPZONE & INPUTS */
+        /* COMPACT DROPZONE & LINK BOX */
         .drop-zone {
-            border: 2px dashed rgba(255,102,0,0.6);
+            border: 2px dashed rgba(255,102,0,0.55);
             border-radius: 12px;
-            padding: 24px 15px;
+            padding: 22px 14px;
             text-align: center;
             cursor: pointer;
             background: rgba(255,255,255,0.02);
@@ -613,83 +625,109 @@ HTML_TEMPLATE = r"""
         }
         .drop-zone:hover, .drop-zone.dragover {
             border-color: var(--cyan);
-            background: rgba(0,243,255,0.08);
-            box-shadow: 0 0 20px rgba(0,243,255,0.2);
+            background: rgba(0,243,255,0.07);
+            box-shadow: 0 0 18px rgba(0,243,255,0.18);
+        }
+        .link-box-wrap {
+            background: rgba(0,0,0,0.5);
+            border: 1.5px solid rgba(0,243,255,0.35);
+            border-radius: 12px;
+            padding: 12px;
+            margin-bottom: 14px;
         }
         .neon-input {
             width: 100%;
-            background: rgba(0,0,0,0.6);
+            background: rgba(0,0,0,0.65);
             border: 1px solid rgba(255,255,255,0.15);
             color: #fff;
-            border-radius: 10px;
-            padding: 11px 13px;
-            font-size: 0.95rem;
+            border-radius: 9px;
+            padding: 9px 11px;
+            font-size: 0.88rem;
             outline: none;
-            margin-bottom: 12px;
             transition: 0.2s;
         }
         .neon-input:focus {
             border-color: var(--cyan);
-            box-shadow: 0 0 12px rgba(0,243,255,0.25);
-        }
-        .field-label {
-            display: block;
-            font-size: 0.78rem;
-            text-transform: uppercase;
-            letter-spacing: 1px;
-            color: #aaa;
-            margin-bottom: 5px;
-            font-weight: 700;
+            box-shadow: 0 0 10px rgba(0,243,255,0.25);
         }
 
-        /* QR FRAME SELECTOR */
+        /* COMPACT QR STUDIO & FRAMES */
         .frame-pills {
             display: flex;
             flex-wrap: wrap;
-            gap: 8px;
+            gap: 6px;
             justify-content: center;
-            margin: 14px 0;
+            margin: 10px 0;
         }
         .frame-pill {
-            padding: 8px 13px;
-            border-radius: 20px;
-            border: 1px solid rgba(255,255,255,0.2);
-            background: rgba(255,255,255,0.05);
-            color: #ddd;
+            padding: 5px 10px;
+            border-radius: 18px;
+            border: 1px solid rgba(255,255,255,0.18);
+            background: rgba(255,255,255,0.04);
+            color: #ccc;
             cursor: pointer;
-            font-size: 0.85rem;
+            font-size: 0.76rem;
             font-weight: 700;
             transition: 0.2s;
         }
+        .frame-pill:hover { border-color: var(--cyan); color: #fff; }
         .frame-pill.active {
             background: linear-gradient(45deg, var(--cyan), var(--purple));
             color: #fff;
             border-color: transparent;
-            box-shadow: 0 0 14px rgba(0,243,255,0.5);
-            transform: scale(1.05);
-        }
-        #styled-qr-canvas {
-            max-width: 100%;
-            height: auto;
-            border-radius: 14px;
-            box-shadow: 0 10px 35px rgba(0,0,0,0.75);
-            display: block;
-            margin: 10px auto;
+            box-shadow: 0 0 12px rgba(0,243,255,0.45);
+            transform: scale(1.04);
         }
 
-        .progress-circle { width: 120px; height: 120px; border-radius: 50%; background: conic-gradient(var(--orange) 0%, #222 0%); display: flex; align-items: center; justify-content: center; margin: 20px auto; box-shadow: 0 0 15px rgba(255, 102, 0, 0.4); }
-        .progress-circle-inner { width: 100px; height: 100px; border-radius: 50%; background: var(--bg); display: flex; align-items: center; justify-content: center; font-size: 1.8rem; font-weight: bold; color: var(--orange); text-shadow: 0 0 10px var(--orange); }
+        /* COMPACT CANVAS PREVIEW ON SCREEN (HD ON DOWNLOAD) */
+        #styled-qr-canvas {
+            max-width: 280px;
+            max-height: 295px;
+            width: auto;
+            height: auto;
+            border-radius: 12px;
+            box-shadow: 0 8px 28px rgba(0,0,0,0.75);
+            display: block;
+            margin: 8px auto;
+        }
+
+        .opt-text-bar {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            margin: 8px 0 6px;
+        }
+        .opt-toggle-btn {
+            background: rgba(255,255,255,0.06);
+            border: 1px dashed rgba(255,255,255,0.25);
+            color: #bbb;
+            font-size: 0.76rem;
+            font-weight: 700;
+            padding: 5px 11px;
+            border-radius: 14px;
+            cursor: pointer;
+            transition: 0.2s;
+        }
+        .opt-toggle-btn:hover, .opt-toggle-btn.open {
+            border-color: var(--cyan);
+            color: var(--cyan);
+            background: rgba(0,243,255,0.1);
+        }
+
+        .progress-circle { width: 100px; height: 100px; border-radius: 50%; background: conic-gradient(var(--orange) 0%, #222 0%); display: flex; align-items: center; justify-content: center; margin: 14px auto; box-shadow: 0 0 15px rgba(255, 102, 0, 0.35); }
+        .progress-circle-inner { width: 82px; height: 82px; border-radius: 50%; background: var(--bg); display: flex; align-items: center; justify-content: center; font-size: 1.4rem; font-weight: bold; color: var(--orange); text-shadow: 0 0 10px var(--orange); }
 
         .file-list-item {
-            padding: 12px 14px;
+            padding: 10px 12px;
             background: rgba(0,0,0,0.55);
             border-radius: 9px;
-            margin-bottom: 10px;
+            margin-bottom: 8px;
             border-left: 4px solid var(--cyan);
             display: flex;
             justify-content: space-between;
             align-items: center;
-            gap: 10px;
+            gap: 8px;
             position: relative;
             z-index: 2;
         }
@@ -697,32 +735,32 @@ HTML_TEMPLATE = r"""
             display: inline-block;
             padding: 3px 8px;
             border-radius: 6px;
-            font-size: 0.72rem;
+            font-size: 0.7rem;
             font-weight: 800;
             text-transform: uppercase;
             letter-spacing: 0.5px;
         }
-        .badge-perm { background: rgba(0,255,102,0.18); color: var(--green); border: 1px solid var(--green); }
-        .badge-temp { background: rgba(255,102,0,0.18); color: var(--orange); border: 1px solid var(--orange); }
+        .badge-perm { background: rgba(0,255,102,0.16); color: var(--green); border: 1px solid var(--green); }
+        .badge-temp { background: rgba(255,102,0,0.16); color: var(--orange); border: 1px solid var(--orange); }
 
         @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0.3; } 100% { opacity: 1; } }
-        .blinking-text { animation: blink 1.5s infinite; color: var(--orange); text-align: center; margin-top: 15px; font-weight: bold; font-size: 1.1rem; }
+        .blinking-text { animation: blink 1.5s infinite; color: var(--orange); text-align: center; margin-top: 10px; font-weight: bold; font-size: 0.95rem; }
 
-        .modal-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); z-index: 1000; display: none; align-items: center; justify-content: center; backdrop-filter: blur(5px); }
-        .modal-content { background: #111; padding: 36px; border-radius: 20px; border: 2px solid var(--cyan); text-align: center; box-shadow: 0 0 40px var(--cyan); animation: popIn 0.35s cubic-bezier(0.175, 0.885, 0.32, 1.275); max-width: 90%; }
-        @keyframes popIn { 0% { transform: scale(0.6); opacity: 0; } 100% { transform: scale(1); opacity: 1; } }
+        .modal-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.78); z-index: 1000; display: none; align-items: center; justify-content: center; backdrop-filter: blur(5px); }
+        .modal-content { background: #111; padding: 28px; border-radius: 18px; border: 2px solid var(--cyan); text-align: center; box-shadow: 0 0 35px var(--cyan); animation: popIn 0.3s ease; max-width: 360px; width: 90%; }
+        @keyframes popIn { 0% { transform: scale(0.7); opacity: 0; } 100% { transform: scale(1); opacity: 1; } }
 
-        @media (max-width: 850px) { .grid-container { grid-template-columns: 1fr; } }
+        @media (max-width: 820px) { .grid-container { grid-template-columns: 1fr; } }
     </style>
 </head>
 <body>
 
     <div class="modal-overlay" id="success-modal">
         <div class="modal-content">
-            <h1 style="font-size: 3.5rem; margin-bottom: 10px;">🚀</h1>
-            <h2 id="modal-title" style="color: var(--cyan); margin-bottom: 10px;">QR Ready!</h2>
-            <p id="modal-desc" style="color: #aaa;">Your styled QR vault is ready to scan.</p>
-            <button class="btn" style="margin-top:20px; background:var(--cyan); color:#000;" onclick="document.getElementById('success-modal').style.display='none'">Awesome</button>
+            <h1 style="font-size: 2.8rem; margin-bottom: 8px;">🚀</h1>
+            <h2 id="modal-title" style="color: var(--cyan); margin-bottom: 8px;">QR Ready!</h2>
+            <p id="modal-desc" style="color: #aaa; font-size: 0.9rem;">Your styled QR is ready to scan.</p>
+            <button class="btn" style="margin-top:16px; background:var(--cyan); color:#000;" onclick="document.getElementById('success-modal').style.display='none'">Awesome</button>
         </div>
     </div>
 
@@ -740,28 +778,28 @@ HTML_TEMPLATE = r"""
     </div>
 
     <!-- ================= RECEIVE VIEW (UNCHANGED) ================= -->
-    <div id="receive-view" style="display:none; width:100%; max-width:1200px;">
-        <button class="btn-action" style="background:#444; color:#fff; margin-bottom: 20px;" onclick="goHome()">🔙 MAIN MENU</button>
+    <div id="receive-view" style="display:none; width:100%; max-width:1050px;">
+        <button class="btn-action" style="background:#444; color:#fff; margin-bottom: 16px;" onclick="goHome()">🔙 MAIN MENU</button>
         <div class="grid-container">
             <div class="box box-cyan">
                 <h2 style="color:var(--cyan); text-align:center;">SCAN TO SEND FILES TO LAPTOP</h2>
                 <div class="pin-display" id="receive-pin" style="color:var(--cyan);">****</div>
 
-                <div id="qr-receive-section" style="text-align:center; margin-top:15px;">
-                    <img id="qr-receive-img" src="" width="190" style="border-radius:10px; box-shadow:0 0 20px var(--cyan);">
+                <div id="qr-receive-section" style="text-align:center; margin-top:12px;">
+                    <img id="qr-receive-img" src="" width="185" style="border-radius:10px; box-shadow:0 0 20px var(--cyan);">
 
-                    <div style="display:flex; gap:10px; justify-content:center; margin-top:15px;">
+                    <div style="display:flex; gap:10px; justify-content:center; margin-top:14px;">
                         <button class="btn-action btn-down" onclick="downloadQR('qr-receive-img', 'Receive')">⬇️ SAVE</button>
                         <button class="btn-action btn-view" onclick="shareQR('qr-receive-img')">🔗 SHARE</button>
                     </div>
                 </div>
             </div>
 
-            <div style="display:flex; flex-direction:column; gap:20px;">
+            <div style="display:flex; flex-direction:column; gap:16px;">
                 <div class="box box-purple">
                     <div class="radar-scan-line"></div>
                     <h2 style="color:var(--purple)">📡 CONNECTED RADAR</h2>
-                    <ul id="device-list" style="list-style:none; color:#ddd; font-size:1.1rem; position:relative; z-index:2;">
+                    <ul id="device-list" style="list-style:none; color:#ddd; font-size:1rem; position:relative; z-index:2;">
                         <li>Scanning network...</li>
                     </ul>
                 </div>
@@ -775,105 +813,120 @@ HTML_TEMPLATE = r"""
         </div>
     </div>
 
-    <!-- ================= UPGRADED SEND VIEW ================= -->
-    <div id="send-view" style="display:none; width:100%; max-width:1150px; margin:auto;">
-        <button class="btn-action" style="background:#444; color:#fff; margin-bottom: 18px;" onclick="goHome()">🔙 MAIN MENU</button>
+    <!-- ================= CLEAN & COMPACT SEND VIEW ================= -->
+    <div id="send-view" style="display:none; width:100%; max-width:960px; margin:auto;">
+        <button class="btn-action" style="background:#444; color:#fff; margin-bottom: 14px;" onclick="goHome()">🔙 MAIN MENU</button>
 
         <div class="grid-container">
-            <!-- LEFT: CONTENT CREATOR (FILES + LINKS + MODE) -->
-            <div class="box box-orange" id="send-creator-box">
-                <h2 id="send-header-title" style="color:var(--orange); text-align:center;">📤 CREATE SHARE VAULT</h2>
+            <!-- LEFT: COMPACT CREATOR + SAVED PERMANENT QRs -->
+            <div style="display:flex; flex-direction:column; gap:16px;">
+                <div class="box box-orange" id="send-creator-box">
+                    <h2 id="send-header-title" style="color:var(--orange); text-align:center;">📤 SEND VIA QR</h2>
 
-                <!-- MODE SELECTOR -->
-                <div class="mode-switch">
-                    <button class="mode-btn active-temp" id="btn-mode-temp" onclick="setShareMode('temp')">⏱️ ONE-TIME (PIN + 60s)</button>
-                    <button class="mode-btn" id="btn-mode-perm" onclick="setShareMode('permanent')">♾️ PERMANENT QR (FIXED)</button>
+                    <!-- 1. ONE-TIME vs PERMANENT -->
+                    <div class="switch-row">
+                        <button class="mode-btn active-temp" id="btn-mode-temp" onclick="setShareMode('temp')">⏱️ ONE-TIME (PIN)</button>
+                        <button class="mode-btn" id="btn-mode-perm" onclick="setShareMode('permanent')">♾️ PERMANENT QR</button>
+                    </div>
+
+                    <!-- 2. FILE vs LINK (ONLY ONE SHOWS AT A TIME) -->
+                    <div class="switch-row">
+                        <button class="tab-btn active-tab" id="tab-file" onclick="setContentType('file')">📁 FILE</button>
+                        <button class="tab-btn" id="tab-link" onclick="setContentType('link')">🔗 LINK</button>
+                    </div>
+
+                    <!-- PANEL A: FILE DROP -->
+                    <div id="panel-file">
+                        <input type="file" id="share-input" multiple style="display:none;" onchange="handleSendFilesPicked(this.files)">
+                        <div class="drop-zone" id="send-drop-zone" onclick="document.getElementById('share-input').click()">
+                            <div style="font-size:2rem;">📂</div>
+                            <p style="color:#ddd; font-weight:600; font-size:0.88rem; margin-top:5px;">Drop Files Here or Click to Browse</p>
+                            <p id="selected-files-summary" style="color:var(--cyan); font-size:0.8rem; margin-top:6px;"></p>
+                        </div>
+                    </div>
+
+                    <!-- PANEL B: LINK PASTE -->
+                    <div id="panel-link" style="display:none;">
+                        <div class="link-box-wrap">
+                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                                <span style="font-size:0.78rem; color:var(--cyan); font-weight:700;">🔗 PASTE LINK(S)</span>
+                                <button type="button" class="btn-action btn-view" style="padding:4px 9px; font-size:0.72rem;" onclick="pasteLinkFromClipboard()">📋 PASTE</button>
+                            </div>
+                            <textarea id="share-links-input" class="neon-input" rows="3" placeholder="https://youtube.com/...&#10;(Multiple links? One per line)"></textarea>
+                        </div>
+                    </div>
+
+                    <!-- GENERATE BUTTON -->
+                    <button class="btn" id="generate-qr-btn" onclick="uploadToPhone()" style="background: linear-gradient(45deg, var(--orange), var(--pink));">
+                        🚀 GENERATE ONE-TIME QR
+                    </button>
+
+                    <!-- PROGRESS -->
+                    <div id="processing-state" style="display:none; text-align:center;">
+                        <div class="blinking-text">⏳ CREATING QR...</div>
+                        <div id="laptop-progress" class="progress-circle">
+                            <div class="progress-circle-inner" id="laptop-progress-text">0%</div>
+                        </div>
+                    </div>
                 </div>
 
-                <p id="mode-helper-text" style="color:#aaa; font-size:0.84rem; text-align:center; margin-bottom:14px;">
-                    Requires PIN on scan & auto-deletes after 60 seconds.
-                </p>
-
-                <!-- CUSTOM TITLE / GIFT TAG -->
-                <label class="field-label">🏷️ QR Card Title / Gift Tag</label>
-                <input type="text" id="qr-title-input" class="neon-input" placeholder="e.g., Surprise Gift 🎁 / Physics Notes / My Links" oninput="redrawStyledQR()">
-
-                <!-- FILE DROP ZONE -->
-                <label class="field-label">📁 Drop or Select Files (Optional)</label>
-                <input type="file" id="share-input" multiple style="display:none;" onchange="handleSendFilesPicked(this.files)">
-                <div class="drop-zone" id="send-drop-zone" onclick="document.getElementById('share-input').click()">
-                    <div style="font-size:2.4rem;">📂</div>
-                    <p style="color:#ddd; font-weight:600; margin-top:6px;">Drag & Drop Files Here or Click to Browse</p>
-                    <p id="selected-files-summary" style="color:var(--cyan); font-size:0.85rem; margin-top:6px;"></p>
-                </div>
-
-                <!-- LINK PASTE & DROP SECTION -->
-                <label class="field-label">🔗 Paste Links (One URL per line)</label>
-                <textarea id="share-links-input" class="neon-input" rows="2" placeholder="https://youtube.com/...&#10;https://drive.google.com/..."></textarea>
-
-                <!-- QUICK NOTE / MESSAGE -->
-                <label class="field-label">📝 Secret Note / Message (Optional)</label>
-                <textarea id="share-note-input" class="neon-input" rows="2" placeholder="Type any message, Wi-Fi password, or note..."></textarea>
-
-                <!-- GENERATE BUTTON -->
-                <button class="btn" id="generate-qr-btn" onclick="uploadToPhone()" style="background: linear-gradient(45deg, var(--orange), var(--pink)); font-size: 1.15rem; padding: 16px;">
-                    🚀 GENERATE STYLED QR
-                </button>
-
-                <!-- PROGRESS -->
-                <div id="processing-state" style="display:none; text-align:center; margin-top: 15px;">
-                    <div class="blinking-text">⏳ PACKING YOUR VAULT...</div>
-                    <div id="laptop-progress" class="progress-circle">
-                        <div class="progress-circle-inner" id="laptop-progress-text">0%</div>
+                <!-- SAVED PERMANENT VAULTS MANAGER -->
+                <div class="box box-green">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                        <h2 style="color:var(--green); margin:0; font-size:0.92rem;">♾️ SAVED PERMANENT QRs</h2>
+                        <button class="btn-action btn-view" style="padding:4px 9px; font-size:0.72rem;" onclick="loadPermanentVaults()">🔄</button>
+                    </div>
+                    <div id="permanent-vault-list" style="max-height:175px; overflow-y:auto; padding-right:3px;">
+                        <p style="color:#666; font-style:italic; font-size:0.84rem;">No permanent QRs yet.</p>
                     </div>
                 </div>
             </div>
 
-            <!-- RIGHT: STYLED QR STUDIO + SAVED PERMANENT VAULTS -->
-            <div style="display:flex; flex-direction:column; gap:20px;">
-                <div class="box box-cyan" id="qr-studio-box" style="text-align:center;">
-                    <h2 style="color:var(--cyan);">🎨 STYLED QR STUDIO</h2>
+            <!-- RIGHT: COMPACT STYLED QR STUDIO -->
+            <div class="box box-cyan" id="qr-studio-box" style="text-align:center;">
+                <h2 style="color:var(--cyan);">🎨 STYLED QR STUDIO</h2>
 
-                    <div id="qr-placeholder" style="padding: 40px 15px; color:#666; font-style:italic;">
-                        Add files, links, or a note on the left and click <b>Generate Styled QR</b> to customize your Gift Wrap / Toffee / Neon QR!
-                    </div>
-
-                    <div id="qr-share-section" style="display:none;">
-                        <div id="qr-mode-badge-wrap" style="margin-bottom:8px;"></div>
-
-                        <div id="pin-wrapper" style="display:none;">
-                            <div style="color:#aaa; font-size:0.82rem; text-transform:uppercase;">One-Time Security PIN</div>
-                            <div class="pin-display" id="send-pin" style="color:var(--orange); margin:4px 0 8px;">****</div>
-                        </div>
-
-                        <!-- FRAME STYLE PICKER -->
-                        <div class="frame-pills">
-                            <button class="frame-pill active" data-frame="gift" onclick="selectFrame('gift', this)">🎁 Gift Wrap</button>
-                            <button class="frame-pill" data-frame="toffee" onclick="selectFrame('toffee', this)">🍬 Toffee</button>
-                            <button class="frame-pill" data-frame="cyber" onclick="selectFrame('cyber', this)">⚡ Cyber Neon</button>
-                            <button class="frame-pill" data-frame="royal" onclick="selectFrame('royal', this)">👑 Royal Gold</button>
-                            <button class="frame-pill" data-frame="polaroid" onclick="selectFrame('polaroid', this)">📸 Polaroid</button>
-                        </div>
-
-                        <!-- HIGH-RES CANVAS PREVIEW -->
-                        <canvas id="styled-qr-canvas" width="600" height="720"></canvas>
-
-                        <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-top:16px;">
-                            <button class="btn-action btn-down" style="padding:10px 16px;" onclick="downloadStyledQR()">⬇️ SAVE QR</button>
-                            <button class="btn-action btn-view" style="padding:10px 16px;" onclick="shareStyledQR()">🔗 SHARE QR</button>
-                            <button class="btn-action" style="background:var(--purple); color:#fff; padding:10px 16px;" onclick="copyCurrentVaultLink()">📋 COPY LINK</button>
-                        </div>
-                    </div>
+                <div id="qr-placeholder" style="padding: 50px 15px; color:#666; font-style:italic; font-size:0.9rem;">
+                    Select a File or paste a Link and hit <b>Generate</b> to customize your QR frame!
                 </div>
 
-                <!-- PERMANENT VAULTS MANAGER -->
-                <div class="box box-green">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-                        <h2 style="color:var(--green); margin:0;">♾️ SAVED PERMANENT QRs</h2>
-                        <button class="btn-action btn-view" style="padding:5px 10px; font-size:0.78rem;" onclick="loadPermanentVaults()">🔄 REFRESH</button>
+                <div id="qr-share-section" style="display:none;">
+                    <div id="qr-mode-badge-wrap" style="margin-bottom:4px;"></div>
+
+                    <div id="pin-wrapper" style="display:none;">
+                        <div class="pin-display" id="send-pin" style="color:var(--orange);">****</div>
                     </div>
-                    <div id="permanent-vault-list" style="max-height:220px; overflow-y:auto; padding-right:4px;">
-                        <p style="color:#666; font-style:italic; font-size:0.9rem;">No permanent QRs created yet.</p>
+
+                    <!-- 10 FRAME STYLE PILLS -->
+                    <div class="frame-pills">
+                        <button class="frame-pill active" data-frame="gift" onclick="selectFrame('gift', this)">🎁 Gift</button>
+                        <button class="frame-pill" data-frame="toffee" onclick="selectFrame('toffee', this)">🍬 Toffee</button>
+                        <button class="frame-pill" data-frame="love" onclick="selectFrame('love', this)">💌 Letter</button>
+                        <button class="frame-pill" data-frame="ticket" onclick="selectFrame('ticket', this)">🎟️ Ticket</button>
+                        <button class="frame-pill" data-frame="cyber" onclick="selectFrame('cyber', this)">⚡ Cyber</button>
+                        <button class="frame-pill" data-frame="gamer" onclick="selectFrame('gamer', this)">🎮 Gamer</button>
+                        <button class="frame-pill" data-frame="royal" onclick="selectFrame('royal', this)">👑 Royal</button>
+                        <button class="frame-pill" data-frame="phone" onclick="selectFrame('phone', this)">📱 Phone</button>
+                        <button class="frame-pill" data-frame="floral" onclick="selectFrame('floral', this)">🌸 Floral</button>
+                        <button class="frame-pill" data-frame="polaroid" onclick="selectFrame('polaroid', this)">📸 Polaroid</button>
+                    </div>
+
+                    <!-- COMPACT CANVAS PREVIEW -->
+                    <canvas id="styled-qr-canvas" width="600" height="600"></canvas>
+
+                    <!-- OPTIONAL QR TEXT TOGGLE -->
+                    <div class="opt-text-bar">
+                        <button type="button" class="opt-toggle-btn" id="opt-text-btn" onclick="toggleOptionalText()">✏️ Add Text on QR (Optional)</button>
+                    </div>
+                    <div id="opt-text-wrap" style="display:none; max-width:300px; margin:0 auto 8px;">
+                        <input type="text" id="qr-caption-input" class="neon-input" style="text-align:center; padding:7px 10px; font-size:0.84rem;" placeholder="Optional text (leave empty for clean QR)" maxlength="26" oninput="redrawStyledQR()">
+                    </div>
+
+                    <!-- ACTIONS -->
+                    <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-top:10px;">
+                        <button class="btn-action btn-down" onclick="downloadStyledQR()">⬇️ SAVE HD</button>
+                        <button class="btn-action btn-view" onclick="shareStyledQR()">🔗 SHARE</button>
+                        <button class="btn-action" style="background:var(--purple); color:#fff;" onclick="copyCurrentVaultLink()">📋 COPY LINK</button>
                     </div>
                 </div>
             </div>
@@ -883,12 +936,12 @@ HTML_TEMPLATE = r"""
     <script>
         const socket = io();
         let currentShareMode = 'temp';
+        let currentContentType = 'file';
         let selectedFilesList = [];
         let activeQRImage = null;
         let activeQRFrame = 'gift';
         let activeQRUrl = '';
         let activeQRMode = 'temp';
-        let activeQRTitle = 'SURPRISE DROP';
 
         socket.on('clear_files', () => {
             document.getElementById('file-list').innerHTML = '<p style="color:#555; font-style:italic;">Listening for files...</p>';
@@ -924,7 +977,6 @@ HTML_TEMPLATE = r"""
             currentShareMode = mode;
             const btnTemp = document.getElementById('btn-mode-temp');
             const btnPerm = document.getElementById('btn-mode-perm');
-            const helper = document.getElementById('mode-helper-text');
             const box = document.getElementById('send-creator-box');
             const genBtn = document.getElementById('generate-qr-btn');
             const header = document.getElementById('send-header-title');
@@ -932,7 +984,6 @@ HTML_TEMPLATE = r"""
             if (mode === 'permanent') {
                 btnTemp.className = 'mode-btn';
                 btnPerm.className = 'mode-btn active-perm';
-                helper.innerText = 'Content stays FIXED inside this QR forever. Scan anytime without PIN!';
                 box.className = 'box box-green';
                 header.style.color = 'var(--green)';
                 genBtn.style.background = 'linear-gradient(45deg, #00c853, #00f3ff)';
@@ -941,12 +992,43 @@ HTML_TEMPLATE = r"""
             } else {
                 btnTemp.className = 'mode-btn active-temp';
                 btnPerm.className = 'mode-btn';
-                helper.innerText = 'Requires PIN on scan & auto-deletes after 60 seconds.';
                 box.className = 'box box-orange';
                 header.style.color = 'var(--orange)';
                 genBtn.style.background = 'linear-gradient(45deg, var(--orange), var(--pink))';
                 genBtn.style.color = '#fff';
                 genBtn.innerText = '🚀 GENERATE ONE-TIME QR';
+            }
+        }
+
+        function setContentType(type) {
+            currentContentType = type;
+            document.getElementById('tab-file').className = type === 'file' ? 'tab-btn active-tab' : 'tab-btn';
+            document.getElementById('tab-link').className = type === 'link' ? 'tab-btn active-tab' : 'tab-btn';
+            document.getElementById('panel-file').style.display = type === 'file' ? 'block' : 'none';
+            document.getElementById('panel-link').style.display = type === 'link' ? 'block' : 'none';
+        }
+
+        async function pasteLinkFromClipboard() {
+            try {
+                const txt = await navigator.clipboard.readText();
+                if (txt) {
+                    const el = document.getElementById('share-links-input');
+                    el.value = el.value.trim() ? (el.value.trim() + '\n' + txt.trim()) : txt.trim();
+                    el.focus();
+                }
+            } catch (e) {
+                alert("Press Ctrl+V to paste your link.");
+            }
+        }
+
+        function toggleOptionalText() {
+            const wrap = document.getElementById('opt-text-wrap');
+            const btn = document.getElementById('opt-text-btn');
+            const isHidden = wrap.style.display === 'none';
+            wrap.style.display = isHidden ? 'block' : 'none';
+            btn.classList.toggle('open', isHidden);
+            if (isHidden) {
+                document.getElementById('qr-caption-input').focus();
             }
         }
 
@@ -967,22 +1049,24 @@ HTML_TEMPLATE = r"""
         function handleSendFilesPicked(fileList) {
             selectedFilesList = Array.from(fileList);
             const summary = document.getElementById('selected-files-summary');
-            if (selectedFilesList.length === 0) {
+            if (!selectedFilesList.length) {
                 summary.innerText = '';
             } else {
-                const names = selectedFilesList.slice(0, 3).map(f => f.name).join(', ');
-                const extra = selectedFilesList.length > 3 ? ` +${selectedFilesList.length - 3} more` : '';
+                const names = selectedFilesList.slice(0, 2).map(f => f.name).join(', ');
+                const extra = selectedFilesList.length > 2 ? ` +${selectedFilesList.length - 2} more` : '';
                 summary.innerText = `✅ ${selectedFilesList.length} file(s): ${names}${extra}`;
             }
         }
 
         function uploadToPhone() {
             const linksVal = document.getElementById('share-links-input').value.trim();
-            const noteVal = document.getElementById('share-note-input').value.trim();
-            const titleVal = document.getElementById('qr-title-input').value.trim();
 
-            if (!selectedFilesList.length && !linksVal && !noteVal) {
-                alert("Please drop/select a file, paste a link, or enter a note first!");
+            if (currentContentType === 'file' && !selectedFilesList.length) {
+                alert("Please drop or select a file first!");
+                return;
+            }
+            if (currentContentType === 'link' && !linksVal) {
+                alert("Please paste at least one link first!");
                 return;
             }
 
@@ -996,10 +1080,13 @@ HTML_TEMPLATE = r"""
 
             const fd = new FormData();
             fd.append('mode', currentShareMode);
-            fd.append('title', titleVal || (currentShareMode === 'permanent' ? 'Permanent Vault' : 'Quick Drop'));
-            fd.append('links', linksVal);
-            fd.append('note', noteVal);
-            selectedFilesList.forEach(f => fd.append('files', f));
+            fd.append('content_type', currentContentType);
+            fd.append('caption', document.getElementById('qr-caption-input').value.trim());
+            if (currentContentType === 'file') {
+                selectedFilesList.forEach(f => fd.append('files', f));
+            } else {
+                fd.append('links', linksVal);
+            }
 
             const xhr = new XMLHttpRequest();
             xhr.open('POST', '/api/share_to_phone', true);
@@ -1032,18 +1119,12 @@ HTML_TEMPLATE = r"""
                     document.getElementById('share-input').value = '';
                     document.getElementById('selected-files-summary').innerText = '';
                     document.getElementById('share-links-input').value = '';
-                    document.getElementById('share-note-input').value = '';
 
                     if (res.mode === 'permanent') {
                         loadPermanentVaults();
-                        document.getElementById('modal-title').innerText = "♾️ Permanent QR Locked!";
-                        document.getElementById('modal-desc').innerText = "Content is permanently fixed to this QR. Pick your favorite Gift/Toffee frame and save!";
                     } else {
-                        document.getElementById('modal-title').innerText = "⏱️ One-Time QR Ready!";
-                        document.getElementById('modal-desc').innerText = "Scan & enter PIN " + res.pin + " within 60 seconds.";
                         socket.emit('notify_upload');
                     }
-                    document.getElementById('success-modal').style.display = 'flex';
                 } catch (err) {
                     alert("Processing error! Please try again.");
                 }
@@ -1061,8 +1142,11 @@ HTML_TEMPLATE = r"""
         function showQRInStudio(data) {
             activeQRUrl = data.url;
             activeQRMode = data.mode;
-            activeQRTitle = data.title || 'NEON VAULT';
-            document.getElementById('qr-title-input').value = activeQRTitle;
+
+            const capInput = document.getElementById('qr-caption-input');
+            if (typeof data.caption === 'string') {
+                capInput.value = data.caption;
+            }
 
             document.getElementById('qr-placeholder').style.display = 'none';
             document.getElementById('qr-share-section').style.display = 'block';
@@ -1071,10 +1155,10 @@ HTML_TEMPLATE = r"""
             const pinWrap = document.getElementById('pin-wrapper');
 
             if (data.mode === 'permanent') {
-                badgeWrap.innerHTML = '<span class="badge badge-perm">♾️ PERMANENT FIXED QR — NO EXPIRY</span>';
+                badgeWrap.innerHTML = '<span class="badge badge-perm">♾️ PERMANENT QR</span>';
                 pinWrap.style.display = 'none';
             } else {
-                badgeWrap.innerHTML = '<span class="badge badge-temp">⏱️ ONE-TIME QR — 60s AUTO-DESTRUCT</span>';
+                badgeWrap.innerHTML = '<span class="badge badge-temp">⏱️ ONE-TIME (60s)</span>';
                 pinWrap.style.display = 'block';
                 document.getElementById('send-pin').innerText = data.pin;
             }
@@ -1094,7 +1178,7 @@ HTML_TEMPLATE = r"""
             redrawStyledQR();
         }
 
-        // ============== CANVAS STYLED QR RENDERER ==============
+        // ============== 10 STYLED QR CANVAS FRAMES ==============
         function drawRoundRect(ctx, x, y, w, h, r) {
             ctx.beginPath();
             ctx.moveTo(x + r, y);
@@ -1113,25 +1197,54 @@ HTML_TEMPLATE = r"""
             if (!activeQRImage) return;
             const canvas = document.getElementById('styled-qr-canvas');
             const ctx = canvas.getContext('2d');
-            const label = (document.getElementById('qr-title-input').value.trim() || activeQRTitle || 'SCAN ME').slice(0, 26);
+            const label = document.getElementById('qr-caption-input').value.trim().slice(0, 26);
 
-            if (activeQRFrame === 'toffee') {
-                canvas.width = 760;
-                canvas.height = 480;
-                drawToffeeFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
-            } else {
-                canvas.width = 600;
-                canvas.height = 720;
-                if (activeQRFrame === 'gift') drawGiftFrame(ctx, 600, 720, activeQRImage, label);
-                else if (activeQRFrame === 'cyber') drawCyberFrame(ctx, 600, 720, activeQRImage, label);
-                else if (activeQRFrame === 'royal') drawRoyalFrame(ctx, 600, 720, activeQRImage, label);
-                else if (activeQRFrame === 'polaroid') drawPolaroidFrame(ctx, 600, 720, activeQRImage, label);
+            switch (activeQRFrame) {
+                case 'gift':
+                    canvas.width = 600; canvas.height = label ? 690 : 600;
+                    drawGiftFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
+                    break;
+                case 'toffee':
+                    canvas.width = 760; canvas.height = 460;
+                    drawToffeeFrame(ctx, 760, 460, activeQRImage, label);
+                    break;
+                case 'love':
+                    canvas.width = 600; canvas.height = label ? 680 : 610;
+                    drawLoveFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
+                    break;
+                case 'ticket':
+                    canvas.width = 740; canvas.height = 440;
+                    drawTicketFrame(ctx, 740, 440, activeQRImage, label);
+                    break;
+                case 'cyber':
+                    canvas.width = 600; canvas.height = label ? 680 : 600;
+                    drawCyberFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
+                    break;
+                case 'gamer':
+                    canvas.width = 600; canvas.height = label ? 680 : 600;
+                    drawGamerFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
+                    break;
+                case 'royal':
+                    canvas.width = 600; canvas.height = label ? 680 : 600;
+                    drawRoyalFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
+                    break;
+                case 'phone':
+                    canvas.width = 520; canvas.height = 700;
+                    drawPhoneFrame(ctx, 520, 700, activeQRImage, label);
+                    break;
+                case 'floral':
+                    canvas.width = 600; canvas.height = label ? 680 : 600;
+                    drawFloralFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
+                    break;
+                case 'polaroid':
+                    canvas.width = 600; canvas.height = 700;
+                    drawPolaroidFrame(ctx, 600, 700, activeQRImage, label);
+                    break;
             }
         }
 
-        // 1. GIFT WRAPPER FRAME
+        // 1. GIFT WRAPPER
         function drawGiftFrame(ctx, W, H, qrImg, label) {
-            // Rich festive gradient background
             const bg = ctx.createLinearGradient(0, 0, W, H);
             bg.addColorStop(0, '#c81d4e');
             bg.addColorStop(0.5, '#ff2a6d');
@@ -1139,355 +1252,383 @@ HTML_TEMPLATE = r"""
             ctx.fillStyle = bg;
             ctx.fillRect(0, 0, W, H);
 
-            // Wrapping paper subtle diagonal pattern
             ctx.save();
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.10)';
+            ctx.strokeStyle = 'rgba(255,255,255,0.10)';
             ctx.lineWidth = 18;
             for (let i = -H; i < W + H; i += 55) {
-                ctx.beginPath();
-                ctx.moveTo(i, 0);
-                ctx.lineTo(i + H, H);
-                ctx.stroke();
+                ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i + H, H); ctx.stroke();
             }
             ctx.restore();
 
-            // Golden Satin Ribbon Cross
-            const ribGradV = ctx.createLinearGradient(W/2 - 36, 0, W/2 + 36, 0);
-            ribGradV.addColorStop(0, '#b8860b');
-            ribGradV.addColorStop(0.5, '#ffe57f');
-            ribGradV.addColorStop(1, '#b8860b');
-            ctx.fillStyle = ribGradV;
+            const ribV = ctx.createLinearGradient(W/2 - 34, 0, W/2 + 34, 0);
+            ribV.addColorStop(0, '#b8860b'); ribV.addColorStop(0.5, '#ffe57f'); ribV.addColorStop(1, '#b8860b');
+            ctx.fillStyle = ribV;
             ctx.fillRect(W/2 - 34, 0, 68, H);
 
-            const ribGradH = ctx.createLinearGradient(0, H/2 - 40, 0, H/2 + 40);
-            ribGradH.addColorStop(0, '#b8860b');
-            ribGradH.addColorStop(0.5, '#ffe57f');
-            ribGradH.addColorStop(1, '#b8860b');
-            ctx.fillStyle = ribGradH;
-            ctx.fillRect(0, 315, W, 62);
+            const ribH = ctx.createLinearGradient(0, 310, 0, 375);
+            ribH.addColorStop(0, '#b8860b'); ribH.addColorStop(0.5, '#ffe57f'); ribH.addColorStop(1, '#b8860b');
+            ctx.fillStyle = ribH;
+            ctx.fillRect(0, 312, W, 62);
 
-            // Top 3D Gift Bow
+            // Bow
             ctx.save();
-            ctx.translate(W/2, 95);
-            // Left bow loop
-            ctx.beginPath();
-            ctx.moveTo(0, 0);
-            ctx.bezierCurveTo(-130, -90, -145, 55, 0, 15);
-            ctx.fillStyle = '#ffd54f';
-            ctx.fill();
-            ctx.lineWidth = 5;
-            ctx.strokeStyle = '#ffab00';
-            ctx.stroke();
-
-            // Right bow loop
-            ctx.beginPath();
-            ctx.moveTo(0, 0);
-            ctx.bezierCurveTo(130, -90, 145, 55, 0, 15);
-            ctx.fillStyle = '#ffd54f';
-            ctx.fill();
-            ctx.stroke();
-
-            // Center knot
-            drawRoundRect(ctx, -26, -20, 52, 46, 14);
-            ctx.fillStyle = '#ffca28';
-            ctx.fill();
-            ctx.stroke();
+            ctx.translate(W/2, 92);
+            ctx.fillStyle = '#ffd54f'; ctx.strokeStyle = '#ffab00'; ctx.lineWidth = 5;
+            ctx.beginPath(); ctx.moveTo(0,0); ctx.bezierCurveTo(-125,-85,-140,52,0,14); ctx.fill(); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(0,0); ctx.bezierCurveTo(125,-85,140,52,0,14); ctx.fill(); ctx.stroke();
+            drawRoundRect(ctx, -25, -18, 50, 44, 14); ctx.fillStyle = '#ffca28'; ctx.fill(); ctx.stroke();
             ctx.restore();
 
-            // White QR Gift Card Box in center
+            // QR Card
             ctx.save();
-            ctx.shadowColor = 'rgba(0,0,0,0.45)';
-            ctx.shadowBlur = 28;
-            ctx.shadowOffsetY = 12;
-            drawRoundRect(ctx, 115, 165, 370, 370, 26);
-            ctx.fillStyle = '#ffffff';
-            ctx.fill();
+            ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowBlur = 26; ctx.shadowOffsetY = 10;
+            drawRoundRect(ctx, 115, 160, 370, 370, 26);
+            ctx.fillStyle = '#ffffff'; ctx.fill();
             ctx.restore();
+            ctx.lineWidth = 6; ctx.strokeStyle = '#ffd700';
+            drawRoundRect(ctx, 115, 160, 370, 370, 26); ctx.stroke();
+            ctx.drawImage(qrImg, 138, 183, 324, 324);
 
-            ctx.lineWidth = 6;
-            ctx.strokeStyle = '#ffd700';
-            drawRoundRect(ctx, 115, 165, 370, 370, 26);
-            ctx.stroke();
-
-            ctx.drawImage(qrImg, 138, 188, 324, 324);
-
-            // Hanging Gift Tag at bottom
-            drawRoundRect(ctx, 75, 575, 450, 95, 20);
-            ctx.fillStyle = 'rgba(15, 10, 25, 0.88)';
-            ctx.fill();
-            ctx.lineWidth = 3;
-            ctx.strokeStyle = '#ffd700';
-            ctx.stroke();
-
-            ctx.fillStyle = '#ffd700';
-            ctx.font = 'bold 18px Segoe UI, sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText('🎁 OPEN YOUR GIFT — SCAN QR 🎁', W/2, 608);
-
-            ctx.fillStyle = '#ffffff';
-            ctx.font = '900 28px Segoe UI, sans-serif';
-            ctx.fillText(label, W/2, 648);
+            if (label) {
+                drawRoundRect(ctx, 85, 565, 430, 82, 18);
+                ctx.fillStyle = 'rgba(15, 10, 25, 0.9)'; ctx.fill();
+                ctx.lineWidth = 3; ctx.strokeStyle = '#ffd700'; ctx.stroke();
+                ctx.fillStyle = '#ffffff'; ctx.font = '900 28px Segoe UI, sans-serif'; ctx.textAlign = 'center';
+                ctx.fillText('🎁 ' + label, W/2, 616);
+            }
         }
 
-        // 2. TOFFEE / CANDY WRAPPER FRAME
+        // 2. TOFFEE WRAPPER
         function drawToffeeFrame(ctx, W, H, qrImg, label) {
-            // Dark glossy backdrop
             const bg = ctx.createRadialGradient(W/2, H/2, 60, W/2, H/2, 450);
-            bg.addColorStop(0, '#1e0b36');
-            bg.addColorStop(1, '#07040e');
-            ctx.fillStyle = bg;
-            ctx.fillRect(0, 0, W, H);
+            bg.addColorStop(0, '#1e0b36'); bg.addColorStop(1, '#07040e');
+            ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
 
-            // Sparkles
-            const stars = [[60,70],[690,85],[95,410],[670,400],[380,28],[200,450],[560,445]];
-            ctx.fillStyle = '#00f3ff';
-            stars.forEach(([sx, sy]) => {
+            const candyGrad = ctx.createLinearGradient(0, 60, 0, H - 60);
+            candyGrad.addColorStop(0, '#ff007f'); candyGrad.addColorStop(0.5, '#ff8a00'); candyGrad.addColorStop(1, '#ff007f');
+
+            // Left & Right twisted ends
+            [[155, 35, 55, 25], [W-155, W-35, W-55, W-25]].forEach(([x0, x1, x2, x3]) => {
                 ctx.beginPath();
-                ctx.arc(sx, sy, 4, 0, Math.PI * 2);
-                ctx.fill();
+                ctx.moveTo(x0, 185); ctx.lineTo(x1, 90); ctx.lineTo(x2, 140); ctx.lineTo(x3, 185);
+                ctx.lineTo(x2, 230); ctx.lineTo(x3, 275); ctx.lineTo(x2, 325); ctx.lineTo(x1, 370);
+                ctx.lineTo(x0, 275); ctx.closePath();
+                ctx.fillStyle = candyGrad; ctx.fill();
+                ctx.lineWidth = 4; ctx.strokeStyle = '#ffd700'; ctx.stroke();
             });
 
-            // Left & Right Twisted Candy Wrapper Ends (Serrated Zigzag)
-            const candyGrad = ctx.createLinearGradient(0, 60, 0, H - 60);
-            candyGrad.addColorStop(0, '#ff007f');
-            candyGrad.addColorStop(0.5, '#ff8a00');
-            candyGrad.addColorStop(1, '#ff007f');
-
-            // Left tail
-            ctx.beginPath();
-            ctx.moveTo(155, 195);
-            ctx.lineTo(35, 95);
-            ctx.lineTo(55, 145);
-            ctx.lineTo(25, 195);
-            ctx.lineTo(55, 240);
-            ctx.lineTo(25, 285);
-            ctx.lineTo(55, 335);
-            ctx.lineTo(35, 385);
-            ctx.lineTo(155, 285);
-            ctx.closePath();
-            ctx.fillStyle = candyGrad;
-            ctx.fill();
-            ctx.lineWidth = 4;
-            ctx.strokeStyle = '#ffd700';
-            ctx.stroke();
-
-            // Right tail
-            ctx.beginPath();
-            ctx.moveTo(W - 155, 195);
-            ctx.lineTo(W - 35, 95);
-            ctx.lineTo(W - 55, 145);
-            ctx.lineTo(W - 25, 195);
-            ctx.lineTo(W - 55, 240);
-            ctx.lineTo(W - 25, 285);
-            ctx.lineTo(W - 55, 335);
-            ctx.lineTo(W - 35, 385);
-            ctx.lineTo(W - 155, 285);
-            ctx.closePath();
-            ctx.fillStyle = candyGrad;
-            ctx.fill();
-            ctx.stroke();
-
-            // Main Candy Pill Body
             ctx.save();
-            ctx.shadowColor = 'rgba(255, 0, 127, 0.55)';
-            ctx.shadowBlur = 30;
-            drawRoundRect(ctx, 145, 50, W - 290, H - 100, 75);
-            const bodyGrad = ctx.createLinearGradient(145, 50, W - 145, H - 50);
-            bodyGrad.addColorStop(0, '#ff1e8e');
-            bodyGrad.addColorStop(0.5, '#ff7b00');
-            bodyGrad.addColorStop(1, '#9d00ff');
-            ctx.fillStyle = bodyGrad;
-            ctx.fill();
+            ctx.shadowColor = 'rgba(255,0,127,0.5)'; ctx.shadowBlur = 28;
+            drawRoundRect(ctx, 145, 45, W - 290, H - 90, 72);
+            const bodyGrad = ctx.createLinearGradient(145, 45, W - 145, H - 45);
+            bodyGrad.addColorStop(0, '#ff1e8e'); bodyGrad.addColorStop(0.5, '#ff7b00'); bodyGrad.addColorStop(1, '#9d00ff');
+            ctx.fillStyle = bodyGrad; ctx.fill();
             ctx.restore();
 
-            // Diagonal glossy candy stripes clipped inside body
             ctx.save();
-            drawRoundRect(ctx, 145, 50, W - 290, H - 100, 75);
-            ctx.clip();
+            drawRoundRect(ctx, 145, 45, W - 290, H - 90, 72); ctx.clip();
             ctx.fillStyle = 'rgba(255,255,255,0.14)';
-            for (let x = 80; x < W; x += 65) {
-                ctx.beginPath();
-                ctx.moveTo(x, 0);
-                ctx.lineTo(x + 28, 0);
-                ctx.lineTo(x - 100, H);
-                ctx.lineTo(x - 128, H);
-                ctx.closePath();
-                ctx.fill();
+            for (let x = 80; x < W; x += 62) {
+                ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + 26, 0); ctx.lineTo(x - 100, H); ctx.lineTo(x - 126, H); ctx.closePath(); ctx.fill();
             }
             ctx.restore();
 
-            // Outer candy border
-            drawRoundRect(ctx, 145, 50, W - 290, H - 100, 75);
-            ctx.lineWidth = 6;
-            ctx.strokeStyle = '#ffd700';
-            ctx.stroke();
+            drawRoundRect(ctx, 145, 45, W - 290, H - 90, 72);
+            ctx.lineWidth = 6; ctx.strokeStyle = '#ffd700'; ctx.stroke();
 
-            // Crisp White QR Card inside Toffee
-            drawRoundRect(ctx, 250, 78, 260, 260, 22);
-            ctx.fillStyle = '#ffffff';
-            ctx.fill();
-            ctx.drawImage(qrImg, 266, 94, 228, 228);
+            const qrY = label ? 68 : 96;
+            const qrS = label ? 256 : 268;
+            drawRoundRect(ctx, (W - qrS)/2, qrY, qrS, qrS, 22);
+            ctx.fillStyle = '#ffffff'; ctx.fill();
+            ctx.drawImage(qrImg, (W - qrS)/2 + 16, qrY + 16, qrS - 32, qrS - 32);
 
-            // Candy Label Banner
-            drawRoundRect(ctx, 200, 354, 360, 52, 26);
-            ctx.fillStyle = 'rgba(10, 5, 20, 0.85)';
-            ctx.fill();
-            ctx.fillStyle = '#fff';
-            ctx.font = '900 22px Segoe UI, sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText('🍬 ' + label + ' 🍬', W/2, 388);
+            if (label) {
+                drawRoundRect(ctx, 200, 342, 360, 48, 24);
+                ctx.fillStyle = 'rgba(10,5,20,0.86)'; ctx.fill();
+                ctx.fillStyle = '#fff'; ctx.font = '900 22px Segoe UI, sans-serif'; ctx.textAlign = 'center';
+                ctx.fillText('🍬 ' + label, W/2, 374);
+            }
         }
 
-        // 3. CYBER NEON BOX FRAME
+        // 3. LOVE LETTER / ENVELOPE
+        function drawLoveFrame(ctx, W, H, qrImg, label) {
+            const bg = ctx.createLinearGradient(0, 0, W, H);
+            bg.addColorStop(0, '#ff758c'); bg.addColorStop(1, '#ff7eb3');
+            ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+            // Soft cream envelope body
+            ctx.save();
+            ctx.shadowColor = 'rgba(120, 0, 45, 0.35)'; ctx.shadowBlur = 30; ctx.shadowOffsetY = 12;
+            drawRoundRect(ctx, 48, 85, W - 96, H - 130, 26);
+            ctx.fillStyle = '#fff5f7'; ctx.fill();
+            ctx.restore();
+
+            // Envelope top V-flap
+            ctx.beginPath();
+            ctx.moveTo(52, 95); ctx.lineTo(W/2, 235); ctx.lineTo(W - 52, 95); ctx.closePath();
+            ctx.fillStyle = '#ffd1dc'; ctx.fill();
+            ctx.lineWidth = 3; ctx.strokeStyle = '#ff9eb5'; ctx.stroke();
+
+            // Wax heart seal
+            ctx.beginPath();
+            ctx.arc(W/2, 108, 34, 0, Math.PI * 2);
+            ctx.fillStyle = '#e6194b'; ctx.fill();
+            ctx.font = '32px Segoe UI'; ctx.textAlign = 'center';
+            ctx.fillText('💌', W/2, 119);
+
+            // QR Card
+            drawRoundRect(ctx, 115, 168, 370, 370, 22);
+            ctx.fillStyle = '#ffffff'; ctx.fill();
+            ctx.lineWidth = 4; ctx.strokeStyle = '#ff4d79'; ctx.stroke();
+            ctx.drawImage(qrImg, 138, 191, 324, 324);
+
+            if (label) {
+                ctx.fillStyle = '#b80f3e';
+                ctx.font = 'italic 900 30px Georgia, serif';
+                ctx.textAlign = 'center';
+                ctx.fillText('❤️ ' + label + ' ❤️', W/2, 602);
+            }
+        }
+
+        // 4. VIP CONCERT / CINEMA TICKET
+        function drawTicketFrame(ctx, W, H, qrImg, label) {
+            ctx.fillStyle = '#090914'; ctx.fillRect(0, 0, W, H);
+
+            // Ticket shape with side cutouts
+            ctx.save();
+            ctx.shadowColor = 'rgba(255, 200, 0, 0.35)'; ctx.shadowBlur = 24;
+            const tGrad = ctx.createLinearGradient(35, 40, W - 35, H - 40);
+            tGrad.addColorStop(0, '#ff9a00'); tGrad.addColorStop(0.5, '#ff2e63'); tGrad.addColorStop(1, '#6a00ff');
+            drawRoundRect(ctx, 36, 40, W - 72, H - 80, 24);
+            ctx.fillStyle = tGrad; ctx.fill();
+            ctx.restore();
+
+            // Side notches
+            ctx.fillStyle = '#090914';
+            ctx.beginPath(); ctx.arc(36, H/2, 26, 0, Math.PI * 2); ctx.fill();
+            ctx.beginPath(); ctx.arc(W - 36, H/2, 26, 0, Math.PI * 2); ctx.fill();
+
+            // Dashed tear line
+            ctx.save();
+            ctx.setLineDash([12, 10]);
+            ctx.strokeStyle = 'rgba(255,255,255,0.65)'; ctx.lineWidth = 4;
+            ctx.beginPath(); ctx.moveTo(275, 58); ctx.lineTo(275, H - 58); ctx.stroke();
+            ctx.restore();
+
+            // Left stub info
+            ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+            ctx.font = '900 34px Segoe UI, sans-serif';
+            ctx.fillText('VIP PASS', 158, 155);
+            ctx.font = 'bold 20px Segoe UI, sans-serif';
+            ctx.fillStyle = '#ffe57f';
+            ctx.fillText('★ ADMIT ONE ★', 158, 195);
+
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '900 22px Segoe UI, sans-serif';
+            ctx.fillText(label ? label.slice(0, 14) : 'SCAN TO ENTER', 158, 285);
+            ctx.font = '600 15px monospace';
+            ctx.fillStyle = 'rgba(255,255,255,0.85)';
+            ctx.fillText('NO. 002026-PRO', 158, 338);
+
+            // Right QR Box
+            drawRoundRect(ctx, 325, 76, 288, 288, 20);
+            ctx.fillStyle = '#ffffff'; ctx.fill();
+            ctx.drawImage(qrImg, 343, 94, 252, 252);
+        }
+
+        // 5. CYBER NEON
         function drawCyberFrame(ctx, W, H, qrImg, label) {
             const accent = activeQRMode === 'permanent' ? '#00ff66' : '#00f3ff';
-            ctx.fillStyle = '#070712';
-            ctx.fillRect(0, 0, W, H);
+            ctx.fillStyle = '#070712'; ctx.fillRect(0, 0, W, H);
 
-            // Subtle Grid
-            ctx.strokeStyle = 'rgba(0, 243, 255, 0.08)';
-            ctx.lineWidth = 1;
+            ctx.strokeStyle = 'rgba(0, 243, 255, 0.08)'; ctx.lineWidth = 1;
             for (let i = 0; i < W; i += 30) { ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, H); ctx.stroke(); }
             for (let j = 0; j < H; j += 30) { ctx.beginPath(); ctx.moveTo(0, j); ctx.lineTo(W, j); ctx.stroke(); }
 
-            // Glowing Outer Frame
             ctx.save();
-            ctx.shadowColor = accent;
-            ctx.shadowBlur = 24;
-            ctx.strokeStyle = accent;
-            ctx.lineWidth = 5;
-            drawRoundRect(ctx, 28, 28, W - 56, H - 56, 26);
-            ctx.stroke();
+            ctx.shadowColor = accent; ctx.shadowBlur = 22;
+            ctx.strokeStyle = accent; ctx.lineWidth = 5;
+            drawRoundRect(ctx, 26, 26, W - 52, H - 52, 24); ctx.stroke();
             ctx.restore();
 
-            // Header Title
-            ctx.fillStyle = accent;
-            ctx.font = '900 24px Segoe UI, sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText(activeQRMode === 'permanent' ? '♾️ PERMANENT CYBER VAULT' : '⚡ NEON CLOUD VAULT', W/2, 85);
-
-            // HUD Corner Brackets around QR
-            const qx = 110, qy = 130, qs = 380;
+            const qx = 110, qy = 110, qs = 380;
             drawRoundRect(ctx, qx, qy, qs, qs, 20);
-            ctx.fillStyle = '#ffffff';
-            ctx.fill();
+            ctx.fillStyle = '#ffffff'; ctx.fill();
             ctx.drawImage(qrImg, qx + 22, qy + 22, qs - 44, qs - 44);
 
-            // Neon corner brackets
-            ctx.strokeStyle = '#ff007f';
-            ctx.lineWidth = 7;
+            // Corner HUD brackets
+            ctx.strokeStyle = '#ff007f'; ctx.lineWidth = 7;
             const b = 36;
-            const corners = [
-                [qx - 14, qy - 14, 1, 1],
-                [qx + qs + 14, qy - 14, -1, 1],
-                [qx - 14, qy + qs + 14, 1, -1],
-                [qx + qs + 14, qy + qs + 14, -1, -1]
-            ];
-            corners.forEach(([cx, cy, dx, dy]) => {
-                ctx.beginPath();
-                ctx.moveTo(cx + dx * b, cy);
-                ctx.lineTo(cx, cy);
-                ctx.lineTo(cx, cy + dy * b);
-                ctx.stroke();
+            [[qx-14,qy-14,1,1],[qx+qs+14,qy-14,-1,1],[qx-14,qy+qs+14,1,-1],[qx+qs+14,qy+qs+14,-1,-1]].forEach(([cx,cy,dx,dy]) => {
+                ctx.beginPath(); ctx.moveTo(cx + dx*b, cy); ctx.lineTo(cx, cy); ctx.lineTo(cx, cy + dy*b); ctx.stroke();
             });
 
-            // Bottom Pill
-            drawRoundRect(ctx, 80, 565, 440, 88, 18);
-            ctx.fillStyle = 'rgba(255, 0, 127, 0.16)';
-            ctx.fill();
-            ctx.strokeStyle = '#ff007f';
-            ctx.lineWidth = 3;
-            ctx.stroke();
-
-            ctx.fillStyle = '#ffffff';
-            ctx.font = '900 28px Segoe UI, sans-serif';
-            ctx.fillText(label, W/2, 608);
-            ctx.fillStyle = accent;
-            ctx.font = 'bold 16px Segoe UI, sans-serif';
-            ctx.fillText('POINT CAMERA TO UNLOCK', W/2, 638);
+            if (label) {
+                drawRoundRect(ctx, 80, 540, 440, 78, 16);
+                ctx.fillStyle = 'rgba(255, 0, 127, 0.16)'; ctx.fill();
+                ctx.strokeStyle = '#ff007f'; ctx.lineWidth = 3; ctx.stroke();
+                ctx.fillStyle = '#ffffff'; ctx.font = '900 28px Segoe UI, sans-serif'; ctx.textAlign = 'center';
+                ctx.fillText('⚡ ' + label, W/2, 589);
+            }
         }
 
-        // 4. ROYAL GOLD FRAME
+        // 6. GAMER RGB CARD
+        function drawGamerFrame(ctx, W, H, qrImg, label) {
+            ctx.fillStyle = '#0a0a10'; ctx.fillRect(0, 0, W, H);
+
+            // RGB Outer Border
+            const rgb = ctx.createLinearGradient(0, 0, W, H);
+            rgb.addColorStop(0, '#00f3ff'); rgb.addColorStop(0.35, '#9d00ff'); rgb.addColorStop(0.7, '#ff007f'); rgb.addColorStop(1, '#00ff66');
+            drawRoundRect(ctx, 18, 18, W - 36, H - 36, 28);
+            ctx.fillStyle = rgb; ctx.fill();
+
+            drawRoundRect(ctx, 30, 30, W - 60, H - 60, 22);
+            ctx.fillStyle = '#11111e'; ctx.fill();
+
+            // Top gamer bar
+            ctx.fillStyle = '#00f3ff';
+            ctx.font = '900 22px Segoe UI, sans-serif'; ctx.textAlign = 'center';
+            ctx.fillText('🎮 PLAYER READY // SCAN QR 🎮', W/2, 78);
+
+            // Diagonal neon accent bars
+            ctx.fillStyle = 'rgba(157, 0, 255, 0.22)';
+            ctx.beginPath(); ctx.moveTo(30, 160); ctx.lineTo(W-30, 110); ctx.lineTo(W-30, 190); ctx.lineTo(30, 240); ctx.closePath(); ctx.fill();
+
+            drawRoundRect(ctx, 110, 112, 380, 380, 20);
+            ctx.fillStyle = '#ffffff'; ctx.fill();
+            ctx.lineWidth = 5; ctx.strokeStyle = rgb; ctx.stroke();
+            ctx.drawImage(qrImg, 132, 134, 336, 336);
+
+            if (label) {
+                drawRoundRect(ctx, 85, 532, 430, 80, 16);
+                ctx.fillStyle = '#1b1b2f'; ctx.fill();
+                ctx.lineWidth = 3; ctx.strokeStyle = '#00ff66'; ctx.stroke();
+                ctx.fillStyle = '#00ff66'; ctx.font = '900 28px Segoe UI, sans-serif';
+                ctx.fillText(label.toUpperCase(), W/2, 582);
+            }
+        }
+
+        // 7. ROYAL GOLD
         function drawRoyalFrame(ctx, W, H, qrImg, label) {
             const bg = ctx.createLinearGradient(0, 0, W, H);
-            bg.addColorStop(0, '#0f0c14');
-            bg.addColorStop(1, '#1c1508');
-            ctx.fillStyle = bg;
-            ctx.fillRect(0, 0, W, H);
+            bg.addColorStop(0, '#0f0c14'); bg.addColorStop(1, '#1c1508');
+            ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
 
-            // Double Gold Ornamental Border
             const gold = ctx.createLinearGradient(0, 0, W, H);
-            gold.addColorStop(0, '#bf953f');
-            gold.addColorStop(0.45, '#fcf6ba');
-            gold.addColorStop(0.75, '#b38728');
-            gold.addColorStop(1, '#fbf5b7');
+            gold.addColorStop(0, '#bf953f'); gold.addColorStop(0.45, '#fcf6ba'); gold.addColorStop(0.75, '#b38728'); gold.addColorStop(1, '#fbf5b7');
 
-            ctx.strokeStyle = gold;
-            ctx.lineWidth = 8;
-            drawRoundRect(ctx, 25, 25, W - 50, H - 50, 20);
-            ctx.stroke();
-
+            ctx.strokeStyle = gold; ctx.lineWidth = 8;
+            drawRoundRect(ctx, 25, 25, W - 50, H - 50, 20); ctx.stroke();
             ctx.lineWidth = 2;
-            drawRoundRect(ctx, 42, 42, W - 84, H - 84, 14);
-            ctx.stroke();
+            drawRoundRect(ctx, 42, 42, W - 84, H - 84, 14); ctx.stroke();
 
-            ctx.fillStyle = gold;
-            ctx.font = 'bold 34px Georgia, serif';
-            ctx.textAlign = 'center';
-            ctx.fillText('👑 VIP VAULT 👑', W/2, 102);
+            ctx.fillStyle = gold; ctx.font = 'bold 30px Georgia, serif'; ctx.textAlign = 'center';
+            ctx.fillText('👑 VIP VAULT 👑', W/2, 95);
 
-            drawRoundRect(ctx, 115, 138, 370, 370, 18);
-            ctx.fillStyle = '#ffffff';
-            ctx.fill();
-            ctx.lineWidth = 5;
-            ctx.strokeStyle = gold;
-            ctx.stroke();
+            drawRoundRect(ctx, 115, 125, 370, 370, 18);
+            ctx.fillStyle = '#ffffff'; ctx.fill();
+            ctx.lineWidth = 5; ctx.strokeStyle = gold; ctx.stroke();
+            ctx.drawImage(qrImg, 137, 147, 326, 326);
 
-            ctx.drawImage(qrImg, 137, 160, 326, 326);
-
-            ctx.fillStyle = '#fcf6ba';
-            ctx.font = 'bold 30px Georgia, serif';
-            ctx.fillText(label, W/2, 580);
-
-            ctx.fillStyle = '#bf953f';
-            ctx.font = '600 17px Segoe UI, sans-serif';
-            ctx.fillText('✦ SCAN TO ACCESS EXCLUSIVE CONTENT ✦', W/2, 625);
+            if (label) {
+                ctx.fillStyle = '#fcf6ba'; ctx.font = 'bold 30px Georgia, serif';
+                ctx.fillText('✦ ' + label + ' ✦', W/2, 578);
+            }
         }
 
-        // 5. POLAROID FRAME
+        // 8. SMARTPHONE MOCKUP FRAME
+        function drawPhoneFrame(ctx, W, H, qrImg, label) {
+            const bg = ctx.createLinearGradient(0, 0, W, H);
+            bg.addColorStop(0, '#0f2027'); bg.addColorStop(0.5, '#203a43'); bg.addColorStop(1, '#2c5364');
+            ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+            // Outer phone metallic chassis
+            ctx.save();
+            ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 30; ctx.shadowOffsetY = 14;
+            drawRoundRect(ctx, 56, 32, W - 112, H - 64, 54);
+            ctx.fillStyle = '#181822'; ctx.fill();
+            ctx.restore();
+            ctx.lineWidth = 5; ctx.strokeStyle = '#4c5468';
+            drawRoundRect(ctx, 56, 32, W - 112, H - 64, 54); ctx.stroke();
+
+            // Inner glowing screen
+            drawRoundRect(ctx, 74, 50, W - 148, H - 100, 40);
+            const scr = ctx.createLinearGradient(74, 50, W - 74, H - 50);
+            scr.addColorStop(0, '#14142b'); scr.addColorStop(1, '#1e1038');
+            ctx.fillStyle = scr; ctx.fill();
+
+            // Dynamic island pill
+            drawRoundRect(ctx, W/2 - 58, 66, 116, 26, 13);
+            ctx.fillStyle = '#000'; ctx.fill();
+
+            // QR Card on screen
+            drawRoundRect(ctx, 102, 135, 316, 316, 24);
+            ctx.fillStyle = '#ffffff'; ctx.fill();
+            ctx.drawImage(qrImg, 118, 151, 284, 284);
+
+            // Bottom label or subtle scan icon
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#00f3ff';
+            ctx.font = 'bold 24px Segoe UI, sans-serif';
+            ctx.fillText(label || 'SCAN WITH CAMERA', W/2, 535);
+
+            // Home bar
+            drawRoundRect(ctx, W/2 - 65, H - 72, 130, 8, 4);
+            ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.fill();
+        }
+
+        // 9. AESTHETIC FLORAL PASTEL
+        function drawFloralFrame(ctx, W, H, qrImg, label) {
+            const bg = ctx.createLinearGradient(0, 0, W, H);
+            bg.addColorStop(0, '#fbc2eb'); bg.addColorStop(0.5, '#a6c1ee'); bg.addColorStop(1, '#fde2e4');
+            ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+            // Soft white frosted card
+            drawRoundRect(ctx, 42, 42, W - 84, H - 84, 34);
+            ctx.fillStyle = 'rgba(255,255,255,0.72)'; ctx.fill();
+            ctx.lineWidth = 4; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+
+            // Corner flowers
+            ctx.font = '46px Segoe UI'; ctx.textAlign = 'center';
+            ctx.fillText('🌸', 86, 100);
+            ctx.fillText('✨', W - 86, 100);
+            ctx.fillText('✨', 86, H - 68);
+            ctx.fillText('🌸', W - 86, H - 68);
+
+            // QR Box
+            ctx.save();
+            ctx.shadowColor = 'rgba(150, 90, 180, 0.25)'; ctx.shadowBlur = 22;
+            drawRoundRect(ctx, 115, 112, 370, 370, 26);
+            ctx.fillStyle = '#ffffff'; ctx.fill();
+            ctx.restore();
+            ctx.drawImage(qrImg, 137, 134, 326, 326);
+
+            if (label) {
+                ctx.fillStyle = '#4a2c5a';
+                ctx.font = '900 28px Georgia, serif';
+                ctx.fillText('🌸 ' + label + ' 🌸', W/2, 574);
+            }
+        }
+
+        // 10. POLAROID
         function drawPolaroidFrame(ctx, W, H, qrImg, label) {
             const bg = ctx.createLinearGradient(0, 0, W, H);
-            bg.addColorStop(0, '#141e30');
-            bg.addColorStop(1, '#243b55');
-            ctx.fillStyle = bg;
-            ctx.fillRect(0, 0, W, H);
+            bg.addColorStop(0, '#141e30'); bg.addColorStop(1, '#243b55');
+            ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
 
             ctx.save();
-            ctx.shadowColor = 'rgba(0,0,0,0.55)';
-            ctx.shadowBlur = 35;
-            ctx.shadowOffsetY = 16;
-            drawRoundRect(ctx, 55, 50, 490, 620, 14);
-            ctx.fillStyle = '#fafafa';
-            ctx.fill();
+            ctx.shadowColor = 'rgba(0,0,0,0.55)'; ctx.shadowBlur = 32; ctx.shadowOffsetY = 14;
+            drawRoundRect(ctx, 55, 45, 490, 610, 14);
+            ctx.fillStyle = '#fafafa'; ctx.fill();
             ctx.restore();
 
-            // Inner dark border
-            ctx.fillStyle = '#111';
-            ctx.fillRect(85, 80, 430, 430);
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(92, 87, 416, 416);
+            ctx.fillStyle = '#111'; ctx.fillRect(85, 75, 430, 430);
+            ctx.fillStyle = '#ffffff'; ctx.fillRect(92, 82, 416, 416);
+            ctx.drawImage(qrImg, 110, 100, 380, 380);
 
-            ctx.drawImage(qrImg, 110, 105, 380, 380);
-
-            // Polaroid Caption
             ctx.fillStyle = '#1a1a2e';
-            ctx.font = 'italic bold 32px Georgia, serif';
-            ctx.textAlign = 'center';
-            ctx.fillText(label, W/2, 580);
-
-            ctx.fillStyle = '#666';
-            ctx.font = 'bold 15px Segoe UI, sans-serif';
-            ctx.fillText('📸 SCAN WITH YOUR PHONE CAMERA', W/2, 622);
+            ctx.font = 'italic bold 32px Georgia, serif'; ctx.textAlign = 'center';
+            ctx.fillText(label || '📸 Scan Me', W/2, 590);
         }
 
         function downloadStyledQR() {
@@ -1504,23 +1645,19 @@ HTML_TEMPLATE = r"""
                 try {
                     const file = new File([blob], `Vault_${activeQRFrame}_QR.png`, { type: 'image/png' });
                     if (navigator.canShare && navigator.canShare({ files: [file] })) {
-                        await navigator.share({ title: activeQRTitle, text: 'Scan this QR!', files: [file] });
+                        await navigator.share({ title: 'Styled QR', files: [file] });
                     } else if (navigator.share) {
-                        await navigator.share({ title: activeQRTitle, url: activeQRUrl });
+                        await navigator.share({ title: 'Styled QR', url: activeQRUrl });
                     } else {
                         copyCurrentVaultLink();
                     }
-                } catch (err) {
-                    console.log('Share cancelled');
-                }
+                } catch (err) {}
             }, 'image/png');
         }
 
         function copyCurrentVaultLink() {
             if (!activeQRUrl) return;
-            navigator.clipboard.writeText(activeQRUrl).then(() => {
-                alert("Link Copied! 📋\n" + activeQRUrl);
-            });
+            navigator.clipboard.writeText(activeQRUrl).then(() => alert("Link Copied! 📋"));
         }
 
         // ============== PERMANENT VAULTS LIST ==============
@@ -1530,22 +1667,19 @@ HTML_TEMPLATE = r"""
             .then(data => {
                 const container = document.getElementById('permanent-vault-list');
                 if (!data.vaults || data.vaults.length === 0) {
-                    container.innerHTML = '<p style="color:#666; font-style:italic; font-size:0.9rem;">No permanent QRs created yet.</p>';
+                    container.innerHTML = '<p style="color:#666; font-style:italic; font-size:0.84rem;">No permanent QRs yet.</p>';
                     return;
                 }
                 container.innerHTML = '';
                 data.vaults.forEach(v => {
-                    const meta = [];
-                    if (v.file_count) meta.push(`📁 ${v.file_count}`);
-                    if (v.link_count) meta.push(`🔗 ${v.link_count}`);
-                    if (v.has_note) meta.push(`📝 Note`);
+                    const badge = v.file_count ? `📁 ${v.file_count} File(s)` : `🔗 ${v.link_count} Link(s)`;
                     container.innerHTML += `
                     <div class="file-list-item" style="border-left-color:var(--green);">
                         <div style="overflow:hidden;">
-                            <div style="font-weight:bold; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(v.title)}</div>
-                            <div style="font-size:0.78rem; color:#888; margin-top:3px;">${meta.join(' • ') || 'Empty'} • ID: ${v.id}</div>
+                            <div style="font-weight:bold; font-size:0.86rem; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(v.title)}</div>
+                            <div style="font-size:0.74rem; color:#888; margin-top:2px;">${badge}</div>
                         </div>
-                        <div style="display:flex; gap:6px; flex-shrink:0;">
+                        <div style="display:flex; gap:5px; flex-shrink:0;">
                             <button class="btn-action btn-view" onclick="openSavedPermQR('${v.id}')">QR</button>
                             <a href="${v.url}" target="_blank" class="btn-action btn-down">OPEN</a>
                             <button class="btn-action btn-del" onclick="deletePermVault('${v.id}')">🗑️</button>
@@ -1561,13 +1695,12 @@ HTML_TEMPLATE = r"""
             .then(data => {
                 if (data.status === 'success') {
                     showQRInStudio(data);
-                    document.getElementById('qr-studio-box').scrollIntoView({ behavior: 'smooth' });
                 }
             });
         }
 
         function deletePermVault(vaultId) {
-            if (!confirm("Delete this permanent QR vault forever?")) return;
+            if (!confirm("Delete this permanent QR vault?")) return;
             fetch(`/api/delete_permanent/${vaultId}`, { method: 'DELETE' })
             .then(r => r.json())
             .then(() => loadPermanentVaults());
@@ -1630,7 +1763,7 @@ HTML_TEMPLATE = r"""
     </script>
 
     {% elif mode == 'phone_auth' %}
-    <!-- ================= PHONE LOGIN / PIN PAGE (SAME AS BEFORE + LINKS SUPPORT) ================= -->
+    <!-- ================= PHONE LOGIN / PIN PAGE (UNCHANGED) ================= -->
     <style>
         .phone-container { width: 100%; max-width: 420px; margin: 20px auto; position: relative; z-index:2; }
         .pin-input { font-size: 2rem; width: 180px; text-align: center; background: #111; color: var(--cyan); border: 2px solid var(--cyan); border-radius: 8px; padding: 10px; margin: 20px 0; outline: none; }
@@ -1786,20 +1919,12 @@ HTML_TEMPLATE = r"""
             fetch('/api/list_shared')
             .then(r => r.json()).then(data => {
                 let list = document.getElementById('download-list');
-                const hasContent = (data.files && data.files.length) || (data.links && data.links.length) || data.note;
+                const hasContent = (data.files && data.files.length) || (data.links && data.links.length);
                 if (!hasContent) {
                     list.innerHTML = '<p style="color:#555; text-align:center;">Empty or expired...</p>';
                     return;
                 }
                 list.innerHTML = '';
-
-                if (data.note) {
-                    list.innerHTML += `
-                    <div class="file-list-item" style="border-left-color:var(--purple); flex-direction:column; align-items:flex-start;">
-                        <div style="font-size:0.75rem; color:var(--purple); font-weight:bold;">📝 NOTE</div>
-                        <div style="white-space:pre-wrap; word-break:break-word; color:#eee; margin:4px 0;">${escapeHtml(data.note)}</div>
-                    </div>`;
-                }
 
                 (data.links || []).forEach(link => {
                     list.innerHTML += `
@@ -1828,26 +1953,18 @@ HTML_TEMPLATE = r"""
     </script>
 
     {% elif mode == 'permanent_view' %}
-    <!-- ================= PERMANENT FIXED QR CONTENT VIEW (NO EXPIRY, NO PIN) ================= -->
-    <div style="width:100%; max-width:520px; margin:20px auto;">
+    <!-- ================= PERMANENT FIXED QR CONTENT VIEW ================= -->
+    <div style="width:100%; max-width:500px; margin:20px auto;">
         <div class="box box-green">
-            <div style="text-align:center; margin-bottom:18px;">
+            <div style="text-align:center; margin-bottom:16px;">
                 <span class="badge badge-perm">♾️ PERMANENT VAULT</span>
-                <h1 style="color:#fff; font-size:1.7rem; margin-top:10px; text-shadow:0 0 15px var(--green);">{{ vault.title }}</h1>
+                {% if vault.caption %}
+                <h1 style="color:#fff; font-size:1.5rem; margin-top:8px; text-shadow:0 0 14px var(--green);">{{ vault.caption }}</h1>
+                {% endif %}
             </div>
-
-            {% if vault.note %}
-            <div style="background:rgba(157,0,255,0.12); border:1px solid var(--purple); border-radius:12px; padding:14px; margin-bottom:16px;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                    <span style="color:var(--purple); font-weight:800; font-size:0.8rem;">📝 MESSAGE / NOTE</span>
-                    <button class="btn-action btn-view" style="padding:4px 10px; font-size:0.75rem;" onclick="copyText(document.getElementById('perm-note').innerText)">COPY</button>
-                </div>
-                <div id="perm-note" style="white-space:pre-wrap; word-break:break-word; color:#f1f1f1; font-size:0.95rem;">{{ vault.note }}</div>
-            </div>
-            {% endif %}
 
             {% if vault.links %}
-            <h2 style="color:var(--cyan); font-size:0.95rem; margin-bottom:10px;">🔗 SHARED LINKS</h2>
+            <h2 style="color:var(--cyan); font-size:0.9rem; margin-bottom:10px;">🔗 SHARED LINKS</h2>
             {% for link in vault.links %}
             <div class="file-list-item" style="border-left-color:var(--cyan);">
                 <div style="font-weight:bold; color:var(--cyan); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:58%;" title="{{ link }}">{{ link }}</div>
@@ -1860,7 +1977,7 @@ HTML_TEMPLATE = r"""
             {% endif %}
 
             {% if vault.files %}
-            <h2 style="color:var(--green); font-size:0.95rem; margin:16px 0 10px;">📁 ATTACHED FILES</h2>
+            <h2 style="color:var(--green); font-size:0.9rem; margin:12px 0 10px;">📁 ATTACHED FILES</h2>
             {% for f in vault.files %}
             <div class="file-list-item" style="border-left-color:var(--green);">
                 <div style="font-weight:bold; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:52%;" title="{{ f }}">{{ f }}</div>
@@ -1881,10 +1998,10 @@ HTML_TEMPLATE = r"""
     </script>
 
     {% elif mode == 'vault_not_found' %}
-    <div class="box box-pink" style="text-align:center; max-width:420px; width:100%;">
-        <h1 style="font-size:3.5rem;">🚫</h1>
-        <h2 style="color:var(--pink); margin-top:10px;">VAULT NOT FOUND</h2>
-        <p style="color:#aaa; margin-top:8px;">This permanent QR vault may have been deleted by the owner.</p>
+    <div class="box box-pink" style="text-align:center; max-width:400px; width:100%;">
+        <h1 style="font-size:3rem;">🚫</h1>
+        <h2 style="color:var(--pink); margin-top:8px;">VAULT NOT FOUND</h2>
+        <p style="color:#aaa; margin-top:6px; font-size:0.9rem;">This permanent QR vault has been deleted.</p>
     </div>
     {% endif %}
 </body>
