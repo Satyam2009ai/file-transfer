@@ -1,5 +1,6 @@
-Flask
-Flask-SocketIO
-qrcode
-Pillow
+flask
+flask-socketio
+qrcode[pil]
+requests
 gunicorn
+simple-websocket
