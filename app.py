@@ -1,32 +1,44 @@
 import os
 import io
 import json
-import base64
 import time
 import uuid
+import base64
 import shutil
+import random
+import hashlib
+import secrets
+import sqlite3
 import zipfile
 import threading
-import random
 import re
-from urllib.parse import urlparse
-from flask import Flask, request, jsonify, send_from_directory, render_template_string
+from urllib.parse import urlparse, quote
+import requests
+from flask import (
+    Flask, request, jsonify, send_from_directory,
+    render_template_string, redirect, session
+)
 from flask_socketio import SocketIO, emit
 import qrcode
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = 'neon-ultimate-vault-v6'
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'neon-ultimate-vault-pro-v7-secret')
+app.config['MAX_CONTENT_LENGTH'] = 1000 * 1024 * 1024  # 1GB Max
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
 
-app.config['MAX_CONTENT_LENGTH'] = 1000 * 1024 * 1024  # 1GB Max
+# --- CLOUD CONFIG (SUPABASE FOR FOREVER STORAGE) ---
+SUPABASE_URL = os.environ.get('SUPABASE_URL', '').rstrip('/')
+SUPABASE_KEY = os.environ.get('SUPABASE_SERVICE_KEY', '').strip()
+SUPABASE_BUCKET = os.environ.get('SUPABASE_BUCKET', 'vault-files').strip()
+USE_SUPABASE = bool(SUPABASE_URL and SUPABASE_KEY)
 
-# --- Server Folders Setup ---
+# --- LOCAL FOLDERS & SQLITE FALLBACK ---
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 UPLOAD_FOLDER = os.path.join(BASE_DIR, 'vault_uploads')
 TEMP_FOLDER = os.path.join(BASE_DIR, 'vault_temp')
 PERMANENT_FOLDER = os.path.join(BASE_DIR, 'vault_permanent')
-DB_FILE = os.path.join(PERMANENT_FOLDER, 'vaults_db.json')
+SQLITE_DB = os.path.join(PERMANENT_FOLDER, 'vaults.db')
 
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(TEMP_FOLDER, exist_ok=True)
@@ -34,20 +46,195 @@ os.makedirs(PERMANENT_FOLDER, exist_ok=True)
 
 DB_LOCK = threading.Lock()
 
-def load_perm_db():
+def init_sqlite():
     with DB_LOCK:
-        if not os.path.exists(DB_FILE):
-            return {}
-        try:
-            with open(DB_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception:
-            return {}
+        conn = sqlite3.connect(SQLITE_DB)
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS vaults (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                caption TEXT DEFAULT '',
+                content_type TEXT DEFAULT 'file',
+                links TEXT DEFAULT '[]',
+                files TEXT DEFAULT '[]',
+                password_hash TEXT DEFAULT '',
+                direct_redirect INTEGER DEFAULT 0,
+                unwrap_anim INTEGER DEFAULT 0,
+                created_at INTEGER NOT NULL
+            )
+        ''')
+        conn.commit()
+        conn.close()
 
-def save_perm_db(data):
+init_sqlite()
+
+def sb_headers(extra=None):
+    h = {
+        'apikey': SUPABASE_KEY,
+        'Authorization': f'Bearer {SUPABASE_KEY}',
+    }
+    if extra:
+        h.update(extra)
+    return h
+
+# ================= STORAGE ABSTRACTION (SUPABASE + SQLITE FALLBACK) =================
+def db_save_vault(vault):
+    if USE_SUPABASE:
+        r = requests.post(
+            f"{SUPABASE_URL}/rest/v1/vaults",
+            headers=sb_headers({'Content-Type': 'application/json', 'Prefer': 'return=minimal'}),
+            json=vault,
+            timeout=20
+        )
+        r.raise_for_status()
+        return
+
     with DB_LOCK:
-        with open(DB_FILE, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        conn = sqlite3.connect(SQLITE_DB)
+        conn.execute('''
+            INSERT OR REPLACE INTO vaults
+            (id, title, caption, content_type, links, files, password_hash, direct_redirect, unwrap_anim, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            vault['id'], vault['title'], vault['caption'], vault['content_type'],
+            json.dumps(vault['links']), json.dumps(vault['files']),
+            vault['password_hash'], int(vault['direct_redirect']),
+            int(vault['unwrap_anim']), int(vault['created_at'])
+        ))
+        conn.commit()
+        conn.close()
+
+def db_get_vault(vault_id):
+    if USE_SUPABASE:
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/vaults",
+            headers=sb_headers(),
+            params={'id': f'eq.{vault_id}', 'select': '*'},
+            timeout=15
+        )
+        r.raise_for_status()
+        rows = r.json()
+        return rows[0] if rows else None
+
+    with DB_LOCK:
+        conn = sqlite3.connect(SQLITE_DB)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute('SELECT * FROM vaults WHERE id = ?', (vault_id,)).fetchone()
+        conn.close()
+        if not row:
+            return None
+        d = dict(row)
+        d['links'] = json.loads(d['links'] or '[]')
+        d['files'] = json.loads(d['files'] or '[]')
+        d['direct_redirect'] = bool(d['direct_redirect'])
+        d['unwrap_anim'] = bool(d['unwrap_anim'])
+        return d
+
+def db_list_vaults():
+    if USE_SUPABASE:
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/vaults",
+            headers=sb_headers(),
+            params={'select': '*', 'order': 'created_at.desc'},
+            timeout=15
+        )
+        r.raise_for_status()
+        return r.json()
+
+    with DB_LOCK:
+        conn = sqlite3.connect(SQLITE_DB)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute('SELECT * FROM vaults ORDER BY created_at DESC').fetchall()
+        conn.close()
+        out = []
+        for row in rows:
+            d = dict(row)
+            d['links'] = json.loads(d['links'] or '[]')
+            d['files'] = json.loads(d['files'] or '[]')
+            d['direct_redirect'] = bool(d['direct_redirect'])
+            d['unwrap_anim'] = bool(d['unwrap_anim'])
+            out.append(d)
+        return out
+
+def db_delete_vault(vault_id, files_list):
+    if USE_SUPABASE:
+        if files_list:
+            prefixes = [f"{vault_id}/{f}" for f in files_list]
+            try:
+                requests.delete(
+                    f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}",
+                    headers=sb_headers({'Content-Type': 'application/json'}),
+                    json={'prefixes': prefixes},
+                    timeout=20
+                )
+            except Exception:
+                pass
+        r = requests.delete(
+            f"{SUPABASE_URL}/rest/v1/vaults",
+            headers=sb_headers(),
+            params={'id': f'eq.{vault_id}'},
+            timeout=15
+        )
+        r.raise_for_status()
+        return
+
+    with DB_LOCK:
+        conn = sqlite3.connect(SQLITE_DB)
+        conn.execute('DELETE FROM vaults WHERE id = ?', (vault_id,))
+        conn.commit()
+        conn.close()
+    vault_dir = os.path.join(PERMANENT_FOLDER, vault_id)
+    if os.path.exists(vault_dir):
+        shutil.rmtree(vault_dir, ignore_errors=True)
+
+def storage_save_perm_file(vault_id, safe_name, file_storage):
+    if USE_SUPABASE:
+        data = file_storage.read()
+        obj_path = f"{vault_id}/{quote(safe_name)}"
+        content_type = file_storage.mimetype or 'application/octet-stream'
+        r = requests.post(
+            f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{obj_path}",
+            headers=sb_headers({'Content-Type': content_type, 'x-upsert': 'true'}),
+            data=data,
+            timeout=60
+        )
+        r.raise_for_status()
+        return
+
+    vault_dir = os.path.join(PERMANENT_FOLDER, vault_id)
+    os.makedirs(vault_dir, exist_ok=True)
+    file_storage.save(os.path.join(vault_dir, safe_name))
+
+def storage_signed_url(vault_id, filename, as_download=False):
+    obj_path = f"{vault_id}/{quote(filename)}"
+    r = requests.post(
+        f"{SUPABASE_URL}/storage/v1/object/sign/{SUPABASE_BUCKET}/{obj_path}",
+        headers=sb_headers({'Content-Type': 'application/json'}),
+        json={'expiresIn': 300},
+        timeout=15
+    )
+    r.raise_for_status()
+    signed = r.json().get('signedURL', '')
+    full_url = f"{SUPABASE_URL}/storage/v1{signed}"
+    if as_download:
+        sep = '&' if '?' in full_url else '?'
+        full_url += f"{sep}download={quote(filename)}"
+    return full_url
+
+# --- PASSWORD HELPERS ---
+def hash_password(pw):
+    if not pw:
+        return ''
+    salt = secrets.token_hex(8)
+    digest = hashlib.sha256((salt + pw).encode('utf-8')).hexdigest()
+    return f"{salt}${digest}"
+
+def verify_password(pw, stored_hash):
+    if not stored_hash or '$' not in stored_hash:
+        return False
+    salt, expected = stored_hash.split('$', 1)
+    actual = hashlib.sha256((salt + pw).encode('utf-8')).hexdigest()
+    return secrets.compare_digest(actual, expected)
 
 # --- SESSION & PIN VARIABLES ---
 SESSION_TOKEN = str(uuid.uuid4().hex)[:10]
@@ -71,7 +258,6 @@ def auto_destruct_worker():
         time.sleep(5)
         current_time = time.time()
 
-        # 1. Clean LAPTOP RECEIVE Files (60s)
         laptop_changed = False
         for filepath, timestamp in list(FILES_FOR_LAPTOP.items()):
             if current_time - timestamp > 60:
@@ -82,11 +268,9 @@ def auto_destruct_worker():
                         pass
                 FILES_FOR_LAPTOP.pop(filepath, None)
                 laptop_changed = True
-
         if laptop_changed:
             socketio.emit('refresh_uploads')
 
-        # 2. Clean ONE-TIME PHONE DOWNLOAD Files & Links (60s)
         phone_changed = False
         for filepath, timestamp in list(FILES_FOR_PHONE.items()):
             if current_time - timestamp > 60:
@@ -143,7 +327,7 @@ def add_header(response):
 def generate_qr_base64(url, action='share', high_contrast=False):
     qr = qrcode.QRCode(
         version=None,
-        error_correction=qrcode.constants.ERROR_CORRECT_H,
+        error_correction=qrcode.constants.ERROR_CORRECT_H,  # 30% recovery for Center Logo!
         box_size=12,
         border=2
     )
@@ -159,9 +343,33 @@ def generate_qr_base64(url, action='share', high_contrast=False):
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 # ================= ROUTES =================
+@app.route('/health')
+def health_check():
+    """Keep-Alive endpoint: pings DB so Supabase free tier never pauses."""
+    try:
+        if USE_SUPABASE:
+            requests.get(
+                f"{SUPABASE_URL}/rest/v1/vaults",
+                headers=sb_headers(),
+                params={'select': 'id', 'limit': '1'},
+                timeout=10
+            )
+        else:
+            with DB_LOCK:
+                conn = sqlite3.connect(SQLITE_DB)
+                conn.execute('SELECT 1')
+                conn.close()
+        return jsonify({'status': 'alive', 'storage': 'supabase' if USE_SUPABASE else 'sqlite'})
+    except Exception as e:
+        return jsonify({'status': 'error', 'msg': str(e)}), 500
+
 @app.route('/')
 def index():
-    return render_template_string(HTML_TEMPLATE, mode='laptop')
+    return render_template_string(
+        HTML_TEMPLATE,
+        mode='laptop',
+        storage_mode='supabase' if USE_SUPABASE else 'sqlite'
+    )
 
 @app.route('/auth')
 def phone_view():
@@ -171,23 +379,54 @@ def phone_view():
         return render_template_string(HTML_TEMPLATE, mode='phone_auth', phone_action=action)
     return "<h1>403 FORBIDDEN - INVALID SECURITY TOKEN (PLEASE SCAN LATEST QR)</h1>", 403
 
-@app.route('/v/<vault_id>')
+@app.route('/v/<vault_id>', methods=['GET', 'POST'])
 def permanent_vault_view(vault_id):
     if not re.match(r'^[a-zA-Z0-9_-]+$', vault_id):
         return "<h1>404 - INVALID VAULT ID</h1>", 404
-    db = load_perm_db()
-    vault = db.get(vault_id)
+    vault = db_get_vault(vault_id)
     if not vault:
         return render_template_string(HTML_TEMPLATE, mode='vault_not_found'), 404
 
-    vault_dir = os.path.join(PERMANENT_FOLDER, vault_id)
-    existing_files = [
-        f for f in vault.get('files', [])
-        if os.path.exists(os.path.join(vault_dir, f))
-    ]
+    # 1. Password Check (if password lock enabled)
+    if vault.get('password_hash'):
+        unlocked_key = f"unlocked_{vault_id}"
+        error_msg = ''
+        if request.method == 'POST':
+            entered = request.form.get('password', '')
+            if verify_password(entered, vault['password_hash']):
+                session[unlocked_key] = True
+                return redirect(f"/v/{vault_id}")
+            else:
+                error_msg = 'Wrong Password! Try again.'
+        if not session.get(unlocked_key):
+            return render_template_string(
+                HTML_TEMPLATE,
+                mode='vault_locked',
+                vault=vault,
+                error_msg=error_msg
+            )
+
+    # 2. Smart Direct-Redirect Mode (Single Link without Unwrap Animation)
+    links = vault.get('links') or []
+    files = vault.get('files') or []
+    if vault.get('direct_redirect') and len(links) == 1 and not files and not vault.get('unwrap_anim'):
+        return redirect(links[0])
+
+    # Verify local files exist when on SQLite
+    if not USE_SUPABASE:
+        vault_dir = os.path.join(PERMANENT_FOLDER, vault_id)
+        files = [f for f in files if os.path.exists(os.path.join(vault_dir, f))]
+
     vault_copy = dict(vault)
-    vault_copy['files'] = existing_files
-    return render_template_string(HTML_TEMPLATE, mode='permanent_view', vault=vault_copy)
+    vault_copy['files'] = files
+    redirect_after_unwrap = links[0] if (vault.get('direct_redirect') and len(links) == 1 and not files) else ''
+
+    return render_template_string(
+        HTML_TEMPLATE,
+        mode='permanent_view',
+        vault=vault_copy,
+        redirect_after_unwrap=redirect_after_unwrap
+    )
 
 @app.route('/api/verify_pin', methods=['POST'])
 def verify_pin():
@@ -232,8 +471,22 @@ def get_file(filename):
 def get_perm_file(vault_id, filename):
     if not re.match(r'^[a-zA-Z0-9_-]+$', vault_id):
         return "Invalid Vault", 400
+    vault = db_get_vault(vault_id)
+    if not vault:
+        return "Vault not found", 404
+    if vault.get('password_hash') and not session.get(f"unlocked_{vault_id}"):
+        return redirect(f"/v/{vault_id}")
+
+    as_download = request.args.get('dl') == '1'
+    if USE_SUPABASE:
+        try:
+            signed_url = storage_signed_url(vault_id, filename, as_download=as_download)
+            return redirect(signed_url)
+        except Exception as e:
+            return f"Cloud file error: {e}", 500
+
     vault_dir = os.path.join(PERMANENT_FOLDER, vault_id)
-    return send_from_directory(vault_dir, filename)
+    return send_from_directory(vault_dir, filename, as_attachment=as_download)
 
 @app.route('/api/upload', methods=['POST'])
 def handle_upload():
@@ -269,13 +522,16 @@ def handle_upload():
 
 @app.route('/api/share_to_phone', methods=['POST'])
 def share_to_phone():
-    # LAPTOP -> PHONE (File OR Link, One-Time OR Permanent)
+    # LAPTOP -> PHONE (File OR Link | One-Time OR Permanent | Password | Direct Redirect | Gift Unwrap)
     try:
         global SEND_PIN, TEMP_SHARE_LINKS, TEMP_SHARE_TIMESTAMP
 
         share_mode = request.form.get('mode', 'temp').strip().lower()
         content_type = request.form.get('content_type', 'file').strip().lower()
         caption = request.form.get('caption', '').strip()
+        password = request.form.get('password', '').strip()
+        direct_redirect = request.form.get('direct_redirect', '0') == '1'
+        unwrap_anim = request.form.get('unwrap_anim', '0') == '1'
 
         files = [f for f in request.files.getlist('files') if f and f.filename] if content_type == 'file' else []
         links = parse_links(request.form.get('links', '')) if content_type == 'link' else []
@@ -290,32 +546,32 @@ def share_to_phone():
         # -------- PERMANENT QR MODE --------
         if share_mode == 'permanent':
             vault_id = uuid.uuid4().hex[:8]
-            vault_dir = os.path.join(PERMANENT_FOLDER, vault_id)
-            os.makedirs(vault_dir, exist_ok=True)
-
             saved_files = []
+            used_names = set()
+
             for idx, file in enumerate(files):
                 safe_name = get_safe_filename(file.filename)
-                dest_path = os.path.join(vault_dir, safe_name)
-                if os.path.exists(dest_path):
+                if safe_name in used_names:
                     name, ext = os.path.splitext(safe_name)
                     safe_name = f"{name}_{idx}{ext}"
-                    dest_path = os.path.join(vault_dir, safe_name)
-                file.save(dest_path)
+                used_names.add(safe_name)
+                storage_save_perm_file(vault_id, safe_name, file)
                 saved_files.append(safe_name)
 
             display_title = caption if caption else auto_vault_label(saved_files, links)
-            db = load_perm_db()
-            db[vault_id] = {
+            vault_doc = {
                 'id': vault_id,
                 'title': display_title,
                 'caption': caption,
                 'content_type': content_type,
                 'links': links,
                 'files': saved_files,
+                'password_hash': hash_password(password),
+                'direct_redirect': bool(direct_redirect and content_type == 'link' and len(links) == 1),
+                'unwrap_anim': bool(unwrap_anim),
                 'created_at': int(time.time())
             }
-            save_perm_db(db)
+            db_save_vault(vault_doc)
 
             url = f"{host_url}/v/{vault_id}"
             qr_b64 = generate_qr_base64(url, 'permanent', high_contrast=True)
@@ -327,6 +583,9 @@ def share_to_phone():
                 'caption': caption,
                 'url': url,
                 'pin': None,
+                'locked': bool(password),
+                'direct': vault_doc['direct_redirect'],
+                'unwrap': vault_doc['unwrap_anim'],
                 'qr': qr_b64
             })
 
@@ -377,32 +636,33 @@ def list_received():
 @app.route('/api/list_shared')
 def list_shared():
     files = [os.path.basename(f) for f in FILES_FOR_PHONE.keys() if os.path.exists(f)]
-    return jsonify({
-        'files': files,
-        'links': TEMP_SHARE_LINKS
-    })
+    return jsonify({'files': files, 'links': TEMP_SHARE_LINKS})
 
 @app.route('/api/list_permanent')
 def list_permanent():
-    db = load_perm_db()
-    host_url = request.host_url.rstrip('/')
-    items = []
-    for vid, v in sorted(db.items(), key=lambda x: x[1].get('created_at', 0), reverse=True):
-        url = f"{host_url}/v/{vid}"
-        items.append({
-            'id': vid,
-            'title': v.get('title', 'Permanent Drop'),
-            'file_count': len(v.get('files', [])),
-            'link_count': len(v.get('links', [])),
-            'created_at': v.get('created_at', 0),
-            'url': url
-        })
-    return jsonify({'vaults': items})
+    try:
+        rows = db_list_vaults()
+        host_url = request.host_url.rstrip('/')
+        items = []
+        for v in rows:
+            vid = v['id']
+            items.append({
+                'id': vid,
+                'title': v.get('title', 'Permanent Drop'),
+                'file_count': len(v.get('files') or []),
+                'link_count': len(v.get('links') or []),
+                'locked': bool(v.get('password_hash')),
+                'direct': bool(v.get('direct_redirect')),
+                'unwrap': bool(v.get('unwrap_anim')),
+                'url': f"{host_url}/v/{vid}"
+            })
+        return jsonify({'vaults': items})
+    except Exception as e:
+        return jsonify({'vaults': [], 'error': str(e)})
 
 @app.route('/api/permanent_qr/<vault_id>')
 def get_permanent_qr(vault_id):
-    db = load_perm_db()
-    vault = db.get(vault_id)
+    vault = db_get_vault(vault_id)
     if not vault:
         return jsonify({'status': 'error', 'msg': 'Vault not found'}), 404
     host_url = request.host_url.rstrip('/')
@@ -412,6 +672,9 @@ def get_permanent_qr(vault_id):
         'mode': 'permanent',
         'vault_id': vault_id,
         'caption': vault.get('caption', ''),
+        'locked': bool(vault.get('password_hash')),
+        'direct': bool(vault.get('direct_redirect')),
+        'unwrap': bool(vault.get('unwrap_anim')),
         'url': url,
         'qr': generate_qr_base64(url, 'permanent', high_contrast=True)
     })
@@ -420,13 +683,9 @@ def get_permanent_qr(vault_id):
 def delete_permanent(vault_id):
     if not re.match(r'^[a-zA-Z0-9_-]+$', vault_id):
         return jsonify({'status': 'error'}), 400
-    db = load_perm_db()
-    if vault_id in db:
-        del db[vault_id]
-        save_perm_db(db)
-    vault_dir = os.path.join(PERMANENT_FOLDER, vault_id)
-    if os.path.exists(vault_dir):
-        shutil.rmtree(vault_dir, ignore_errors=True)
+    vault = db_get_vault(vault_id)
+    if vault:
+        db_delete_vault(vault_id, vault.get('files') or [])
     return jsonify({'status': 'success'})
 
 # ================= SOCKET EVENTS =================
@@ -439,8 +698,7 @@ def handle_connect():
 
 @socketio.on('disconnect')
 def handle_disconnect():
-    if request.sid in CONNECTED_DEVICES:
-        del CONNECTED_DEVICES[request.sid]
+    CONNECTED_DEVICES.pop(request.sid, None)
     emit('update_radar', {'devices': list(CONNECTED_DEVICES.values())}, broadcast=True)
 
 @socketio.on('notify_upload')
@@ -506,48 +764,29 @@ HTML_TEMPLATE = r"""
         .box-green { border-top: 3px solid var(--green); box-shadow: 0 -4px 20px rgba(0,255,102,0.18); }
 
         .radar-scan-line {
-            position: absolute;
-            top: 0; left: 0; width: 100%; height: 3px;
+            position: absolute; top: 0; left: 0; width: 100%; height: 3px;
             background: var(--purple);
             box-shadow: 0 0 15px var(--purple), 0 0 30px var(--purple);
-            animation: scanRadar 3s linear infinite;
-            z-index: 0;
-            opacity: 0.7;
+            animation: scanRadar 3s linear infinite; z-index: 0; opacity: 0.7;
         }
         @keyframes scanRadar { 0% { top: -10%; opacity: 0; } 10% { opacity: 1; } 90% { opacity: 1; } 100% { top: 110%; opacity: 0; } }
 
-        .grid-container { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; max-width: 960px; width: 100%; position: relative; z-index: 1; align-items: start; }
-        h2 { margin-bottom: 12px; font-size: 1.02rem; text-transform: uppercase; letter-spacing: 1px; text-shadow: 0 0 10px currentColor; position: relative; z-index: 2; }
-        .pin-display { font-size: 2.5rem; letter-spacing: 12px; text-align: center; font-weight: 900; color: var(--text); text-shadow: 0 0 18px currentColor; margin: 6px 0; }
+        .grid-container { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; max-width: 980px; width: 100%; position: relative; z-index: 1; align-items: start; }
+        h2 { margin-bottom: 12px; font-size: 1rem; text-transform: uppercase; letter-spacing: 1px; text-shadow: 0 0 10px currentColor; position: relative; z-index: 2; }
+        .pin-display { font-size: 2.4rem; letter-spacing: 12px; text-align: center; font-weight: 900; color: var(--text); text-shadow: 0 0 18px currentColor; margin: 4px 0; }
 
         .btn {
             background: linear-gradient(45deg, var(--purple), var(--pink));
-            color: var(--text);
-            padding: 12px;
-            border: none;
-            border-radius: 10px;
-            cursor: pointer;
-            transition: 0.25s;
-            width: 100%;
-            text-transform: uppercase;
-            font-weight: 800;
-            font-size: 0.95rem;
-            letter-spacing: 0.5px;
+            color: var(--text); padding: 12px; border: none; border-radius: 10px;
+            cursor: pointer; transition: 0.25s; width: 100%; text-transform: uppercase;
+            font-weight: 800; font-size: 0.92rem; letter-spacing: 0.5px;
         }
         .btn:hover { filter: brightness(1.16); transform: scale(1.01); }
 
         .btn-action {
-            color: #000;
-            border: none;
-            padding: 7px 12px;
-            border-radius: 7px;
-            font-weight: bold;
-            cursor: pointer;
-            text-decoration: none;
-            font-size: 0.8rem;
-            text-align: center;
-            display: inline-block;
-            transition: 0.2s;
+            color: #000; border: none; padding: 7px 12px; border-radius: 7px;
+            font-weight: bold; cursor: pointer; text-decoration: none;
+            font-size: 0.78rem; text-align: center; display: inline-block; transition: 0.2s;
         }
         .btn-view { background: var(--cyan); box-shadow: 0 0 10px rgba(0,243,255,0.4); }
         .btn-down { background: var(--green); box-shadow: 0 0 10px rgba(0,255,102,0.4); }
@@ -558,11 +797,8 @@ HTML_TEMPLATE = r"""
         .big-circle {
             width: 240px; height: 240px; border-radius: 50%;
             display: flex; flex-direction: column; justify-content: center; align-items: center;
-            cursor: pointer; transition: 0.4s;
-            background: rgba(10,10,15,0.85);
-            border: 4px solid rgba(255,255,255,0.1);
-            box-shadow: 0 0 30px rgba(0,0,0,0.5);
-            backdrop-filter: blur(5px);
+            cursor: pointer; transition: 0.4s; background: rgba(10,10,15,0.85);
+            border: 4px solid rgba(255,255,255,0.1); box-shadow: 0 0 30px rgba(0,0,0,0.5); backdrop-filter: blur(5px);
         }
         .big-circle h1 { font-size: 4.5rem; margin-bottom: 8px; text-shadow: 0 0 20px currentColor; }
         .big-circle h2 { font-size: 1.65rem; font-weight: 900; text-shadow: 0 0 10px currentColor; color: #fff; }
@@ -571,198 +807,130 @@ HTML_TEMPLATE = r"""
         .circle-send:hover { border-color: var(--orange); box-shadow: 0 0 45px var(--orange); transform: scale(1.05); }
         .circle-send:hover h2 { color: var(--orange); }
 
-        /* MODE & CONTENT SWITCHERS */
         .switch-row {
-            display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 8px;
-            background: rgba(0,0,0,0.55);
-            padding: 5px;
-            border-radius: 10px;
-            border: 1px solid rgba(255,255,255,0.08);
-            margin-bottom: 12px;
+            display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+            background: rgba(0,0,0,0.55); padding: 5px; border-radius: 10px;
+            border: 1px solid rgba(255,255,255,0.08); margin-bottom: 11px;
         }
         .mode-btn, .tab-btn {
-            padding: 9px 8px;
-            border: 1.5px solid transparent;
-            border-radius: 8px;
-            background: transparent;
-            color: #999;
-            font-weight: 800;
-            cursor: pointer;
-            transition: 0.2s;
-            font-size: 0.82rem;
+            padding: 9px 8px; border: 1.5px solid transparent; border-radius: 8px;
+            background: transparent; color: #999; font-weight: 800; cursor: pointer;
+            transition: 0.2s; font-size: 0.8rem;
         }
-        .mode-btn.active-temp {
-            background: rgba(255,102,0,0.16);
-            border-color: var(--orange);
-            color: var(--orange);
-            box-shadow: 0 0 12px rgba(255,102,0,0.25);
-        }
-        .mode-btn.active-perm {
-            background: rgba(0,255,102,0.14);
-            border-color: var(--green);
-            color: var(--green);
-            box-shadow: 0 0 12px rgba(0,255,102,0.25);
-        }
-        .tab-btn.active-tab {
-            background: rgba(0,243,255,0.14);
-            border-color: var(--cyan);
-            color: var(--cyan);
-            box-shadow: 0 0 12px rgba(0,243,255,0.22);
-        }
+        .mode-btn.active-temp { background: rgba(255,102,0,0.16); border-color: var(--orange); color: var(--orange); box-shadow: 0 0 12px rgba(255,102,0,0.25); }
+        .mode-btn.active-perm { background: rgba(0,255,102,0.14); border-color: var(--green); color: var(--green); box-shadow: 0 0 12px rgba(0,255,102,0.25); }
+        .tab-btn.active-tab { background: rgba(0,243,255,0.14); border-color: var(--cyan); color: var(--cyan); box-shadow: 0 0 12px rgba(0,243,255,0.22); }
 
-        /* COMPACT DROPZONE & LINK BOX */
         .drop-zone {
-            border: 2px dashed rgba(255,102,0,0.55);
-            border-radius: 12px;
-            padding: 22px 14px;
-            text-align: center;
-            cursor: pointer;
-            background: rgba(255,255,255,0.02);
-            transition: 0.25s;
-            margin-bottom: 14px;
+            border: 2px dashed rgba(255,102,0,0.55); border-radius: 12px; padding: 20px 14px;
+            text-align: center; cursor: pointer; background: rgba(255,255,255,0.02); transition: 0.25s; margin-bottom: 12px;
         }
-        .drop-zone:hover, .drop-zone.dragover {
-            border-color: var(--cyan);
-            background: rgba(0,243,255,0.07);
-            box-shadow: 0 0 18px rgba(0,243,255,0.18);
-        }
+        .drop-zone:hover, .drop-zone.dragover { border-color: var(--cyan); background: rgba(0,243,255,0.07); }
+
         .link-box-wrap {
-            background: rgba(0,0,0,0.5);
-            border: 1.5px solid rgba(0,243,255,0.35);
-            border-radius: 12px;
-            padding: 12px;
-            margin-bottom: 14px;
+            background: rgba(0,0,0,0.5); border: 1.5px solid rgba(0,243,255,0.35);
+            border-radius: 12px; padding: 11px; margin-bottom: 12px;
         }
         .neon-input {
-            width: 100%;
-            background: rgba(0,0,0,0.65);
-            border: 1px solid rgba(255,255,255,0.15);
-            color: #fff;
-            border-radius: 9px;
-            padding: 9px 11px;
-            font-size: 0.88rem;
-            outline: none;
-            transition: 0.2s;
+            width: 100%; background: rgba(0,0,0,0.65); border: 1px solid rgba(255,255,255,0.15);
+            color: #fff; border-radius: 9px; padding: 8px 11px; font-size: 0.86rem; outline: none; transition: 0.2s;
         }
-        .neon-input:focus {
-            border-color: var(--cyan);
-            box-shadow: 0 0 10px rgba(0,243,255,0.25);
+        .neon-input:focus { border-color: var(--cyan); box-shadow: 0 0 10px rgba(0,243,255,0.25); }
+
+        /* PRO OPTIONS CHIPS */
+        .pro-opts-row {
+            display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 11px;
+        }
+        .chip-toggle {
+            display: inline-flex; align-items: center; gap: 5px;
+            padding: 6px 10px; border-radius: 18px; font-size: 0.75rem; font-weight: 700;
+            background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.16);
+            color: #bbb; cursor: pointer; transition: 0.2s; user-select: none;
+        }
+        .chip-toggle.on {
+            background: rgba(0,255,102,0.16); border-color: var(--green); color: var(--green);
+            box-shadow: 0 0 10px rgba(0,255,102,0.25);
         }
 
-        /* COMPACT QR STUDIO & FRAMES */
-        .frame-pills {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px;
-            justify-content: center;
-            margin: 10px 0;
+        /* 30-FRAME SCROLLABLE COMPACT PICKER */
+        .frame-tray {
+            display: flex; flex-wrap: wrap; gap: 5px; justify-content: center;
+            max-height: 98px; overflow-y: auto; padding: 6px 4px;
+            background: rgba(0,0,0,0.35); border-radius: 10px;
+            border: 1px solid rgba(255,255,255,0.08); margin: 8px 0;
         }
+        .frame-tray::-webkit-scrollbar { width: 5px; }
+        .frame-tray::-webkit-scrollbar-thumb { background: rgba(0,243,255,0.35); border-radius: 5px; }
         .frame-pill {
-            padding: 5px 10px;
-            border-radius: 18px;
-            border: 1px solid rgba(255,255,255,0.18);
-            background: rgba(255,255,255,0.04);
-            color: #ccc;
-            cursor: pointer;
-            font-size: 0.76rem;
-            font-weight: 700;
-            transition: 0.2s;
+            padding: 4px 9px; border-radius: 15px; border: 1px solid rgba(255,255,255,0.15);
+            background: rgba(255,255,255,0.04); color: #ccc; cursor: pointer;
+            font-size: 0.72rem; font-weight: 700; transition: 0.18s;
         }
         .frame-pill:hover { border-color: var(--cyan); color: #fff; }
         .frame-pill.active {
             background: linear-gradient(45deg, var(--cyan), var(--purple));
-            color: #fff;
-            border-color: transparent;
-            box-shadow: 0 0 12px rgba(0,243,255,0.45);
-            transform: scale(1.04);
+            color: #fff; border-color: transparent; box-shadow: 0 0 10px rgba(0,243,255,0.45);
         }
 
-        /* COMPACT CANVAS PREVIEW ON SCREEN (HD ON DOWNLOAD) */
         #styled-qr-canvas {
-            max-width: 280px;
-            max-height: 295px;
-            width: auto;
-            height: auto;
-            border-radius: 12px;
-            box-shadow: 0 8px 28px rgba(0,0,0,0.75);
-            display: block;
-            margin: 8px auto;
+            max-width: 265px; max-height: 275px; width: auto; height: auto;
+            border-radius: 12px; box-shadow: 0 8px 28px rgba(0,0,0,0.75);
+            display: block; margin: 8px auto;
         }
 
-        .opt-text-bar {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: 8px;
-            margin: 8px 0 6px;
+        .studio-mini-bar {
+            display: flex; align-items: center; justify-content: center; gap: 7px; flex-wrap: wrap; margin: 7px 0;
         }
         .opt-toggle-btn {
-            background: rgba(255,255,255,0.06);
-            border: 1px dashed rgba(255,255,255,0.25);
-            color: #bbb;
-            font-size: 0.76rem;
-            font-weight: 700;
-            padding: 5px 11px;
-            border-radius: 14px;
-            cursor: pointer;
-            transition: 0.2s;
+            background: rgba(255,255,255,0.06); border: 1px dashed rgba(255,255,255,0.24);
+            color: #bbb; font-size: 0.73rem; font-weight: 700; padding: 5px 10px;
+            border-radius: 14px; cursor: pointer; transition: 0.2s;
         }
         .opt-toggle-btn:hover, .opt-toggle-btn.open {
-            border-color: var(--cyan);
-            color: var(--cyan);
-            background: rgba(0,243,255,0.1);
+            border-color: var(--cyan); color: var(--cyan); background: rgba(0,243,255,0.1);
         }
 
-        .progress-circle { width: 100px; height: 100px; border-radius: 50%; background: conic-gradient(var(--orange) 0%, #222 0%); display: flex; align-items: center; justify-content: center; margin: 14px auto; box-shadow: 0 0 15px rgba(255, 102, 0, 0.35); }
-        .progress-circle-inner { width: 82px; height: 82px; border-radius: 50%; background: var(--bg); display: flex; align-items: center; justify-content: center; font-size: 1.4rem; font-weight: bold; color: var(--orange); text-shadow: 0 0 10px var(--orange); }
+        .progress-circle { width: 96px; height: 96px; border-radius: 50%; background: conic-gradient(var(--orange) 0%, #222 0%); display: flex; align-items: center; justify-content: center; margin: 12px auto; }
+        .progress-circle-inner { width: 78px; height: 78px; border-radius: 50%; background: var(--bg); display: flex; align-items: center; justify-content: center; font-size: 1.3rem; font-weight: bold; color: var(--orange); }
 
         .file-list-item {
-            padding: 10px 12px;
-            background: rgba(0,0,0,0.55);
-            border-radius: 9px;
-            margin-bottom: 8px;
-            border-left: 4px solid var(--cyan);
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 8px;
-            position: relative;
-            z-index: 2;
+            padding: 9px 11px; background: rgba(0,0,0,0.55); border-radius: 9px; margin-bottom: 8px;
+            border-left: 4px solid var(--cyan); display: flex; justify-content: space-between;
+            align-items: center; gap: 8px; position: relative; z-index: 2;
         }
-        .badge {
-            display: inline-block;
-            padding: 3px 8px;
-            border-radius: 6px;
-            font-size: 0.7rem;
-            font-weight: 800;
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-        }
+        .badge { display: inline-block; padding: 3px 8px; border-radius: 6px; font-size: 0.68rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.4px; }
         .badge-perm { background: rgba(0,255,102,0.16); color: var(--green); border: 1px solid var(--green); }
         .badge-temp { background: rgba(255,102,0,0.16); color: var(--orange); border: 1px solid var(--orange); }
+        .badge-cloud { background: rgba(0,243,255,0.14); color: var(--cyan); border: 1px solid var(--cyan); }
 
         @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0.3; } 100% { opacity: 1; } }
-        .blinking-text { animation: blink 1.5s infinite; color: var(--orange); text-align: center; margin-top: 10px; font-weight: bold; font-size: 0.95rem; }
+        .blinking-text { animation: blink 1.5s infinite; color: var(--orange); text-align: center; margin-top: 8px; font-weight: bold; font-size: 0.9rem; }
 
-        .modal-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.78); z-index: 1000; display: none; align-items: center; justify-content: center; backdrop-filter: blur(5px); }
-        .modal-content { background: #111; padding: 28px; border-radius: 18px; border: 2px solid var(--cyan); text-align: center; box-shadow: 0 0 35px var(--cyan); animation: popIn 0.3s ease; max-width: 360px; width: 90%; }
-        @keyframes popIn { 0% { transform: scale(0.7); opacity: 0; } 100% { transform: scale(1); opacity: 1; } }
+        /* GIFT UNWRAP OVERLAY ANIMATION */
+        .gift-stage {
+            text-align: center; padding: 34px 20px; cursor: pointer;
+            background: radial-gradient(circle at center, rgba(255,0,127,0.22), rgba(15,10,30,0.96));
+            border-radius: 22px; border: 2px solid var(--gold);
+            box-shadow: 0 0 45px rgba(255,0,127,0.35);
+            transition: transform 0.3s ease, opacity 0.4s ease;
+        }
+        .gift-box-icon {
+            font-size: 6rem; display: inline-block;
+            animation: giftBounce 1.4s ease-in-out infinite;
+            filter: drop-shadow(0 0 25px rgba(255,215,0,0.65));
+        }
+        @keyframes giftBounce {
+            0%, 100% { transform: translateY(0) rotate(0deg) scale(1); }
+            30% { transform: translateY(-14px) rotate(-5deg) scale(1.06); }
+            60% { transform: translateY(-6px) rotate(5deg) scale(1.04); }
+        }
+        .gift-stage.opening { transform: scale(1.22); opacity: 0; }
+        #confetti-canvas { position: fixed; inset: 0; pointer-events: none; z-index: 9999; }
 
         @media (max-width: 820px) { .grid-container { grid-template-columns: 1fr; } }
     </style>
 </head>
 <body>
-
-    <div class="modal-overlay" id="success-modal">
-        <div class="modal-content">
-            <h1 style="font-size: 2.8rem; margin-bottom: 8px;">🚀</h1>
-            <h2 id="modal-title" style="color: var(--cyan); margin-bottom: 8px;">QR Ready!</h2>
-            <p id="modal-desc" style="color: #aaa; font-size: 0.9rem;">Your styled QR is ready to scan.</p>
-            <button class="btn" style="margin-top:16px; background:var(--cyan); color:#000;" onclick="document.getElementById('success-modal').style.display='none'">Awesome</button>
-        </div>
-    </div>
 
     {% if mode == 'laptop' %}
 
@@ -778,23 +946,20 @@ HTML_TEMPLATE = r"""
     </div>
 
     <!-- ================= RECEIVE VIEW (UNCHANGED) ================= -->
-    <div id="receive-view" style="display:none; width:100%; max-width:1050px;">
-        <button class="btn-action" style="background:#444; color:#fff; margin-bottom: 16px;" onclick="goHome()">🔙 MAIN MENU</button>
+    <div id="receive-view" style="display:none; width:100%; max-width:1020px;">
+        <button class="btn-action" style="background:#444; color:#fff; margin-bottom: 14px;" onclick="goHome()">🔙 MAIN MENU</button>
         <div class="grid-container">
             <div class="box box-cyan">
                 <h2 style="color:var(--cyan); text-align:center;">SCAN TO SEND FILES TO LAPTOP</h2>
                 <div class="pin-display" id="receive-pin" style="color:var(--cyan);">****</div>
-
-                <div id="qr-receive-section" style="text-align:center; margin-top:12px;">
+                <div style="text-align:center; margin-top:12px;">
                     <img id="qr-receive-img" src="" width="185" style="border-radius:10px; box-shadow:0 0 20px var(--cyan);">
-
                     <div style="display:flex; gap:10px; justify-content:center; margin-top:14px;">
                         <button class="btn-action btn-down" onclick="downloadQR('qr-receive-img', 'Receive')">⬇️ SAVE</button>
                         <button class="btn-action btn-view" onclick="shareQR('qr-receive-img')">🔗 SHARE</button>
                     </div>
                 </div>
             </div>
-
             <div style="display:flex; flex-direction:column; gap:16px;">
                 <div class="box box-purple">
                     <div class="radar-scan-line"></div>
@@ -813,13 +978,18 @@ HTML_TEMPLATE = r"""
         </div>
     </div>
 
-    <!-- ================= CLEAN & COMPACT SEND VIEW ================= -->
-    <div id="send-view" style="display:none; width:100%; max-width:960px; margin:auto;">
-        <button class="btn-action" style="background:#444; color:#fff; margin-bottom: 14px;" onclick="goHome()">🔙 MAIN MENU</button>
+    <!-- ================= PRO SEND VIEW ================= -->
+    <div id="send-view" style="display:none; width:100%; max-width:980px; margin:auto;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; flex-wrap:wrap; gap:8px;">
+            <button class="btn-action" style="background:#444; color:#fff;" onclick="goHome()">🔙 MAIN MENU</button>
+            <span class="badge {{ 'badge-perm' if storage_mode == 'supabase' else 'badge-cloud' }}">
+                {{ '☁️ SUPABASE CLOUD ACTIVE (FOREVER LIVE)' if storage_mode == 'supabase' else '💾 LOCAL SQLITE MODE' }}
+            </span>
+        </div>
 
         <div class="grid-container">
-            <!-- LEFT: COMPACT CREATOR + SAVED PERMANENT QRs -->
-            <div style="display:flex; flex-direction:column; gap:16px;">
+            <!-- LEFT: COMPACT CREATOR + SAVED PERMANENT VAULTS -->
+            <div style="display:flex; flex-direction:column; gap:15px;">
                 <div class="box box-orange" id="send-creator-box">
                     <h2 id="send-header-title" style="color:var(--orange); text-align:center;">📤 SEND VIA QR</h2>
 
@@ -829,7 +999,7 @@ HTML_TEMPLATE = r"""
                         <button class="mode-btn" id="btn-mode-perm" onclick="setShareMode('permanent')">♾️ PERMANENT QR</button>
                     </div>
 
-                    <!-- 2. FILE vs LINK (ONLY ONE SHOWS AT A TIME) -->
+                    <!-- 2. FILE vs LINK (ONE AT A TIME) -->
                     <div class="switch-row">
                         <button class="tab-btn active-tab" id="tab-file" onclick="setContentType('file')">📁 FILE</button>
                         <button class="tab-btn" id="tab-link" onclick="setContentType('link')">🔗 LINK</button>
@@ -839,20 +1009,32 @@ HTML_TEMPLATE = r"""
                     <div id="panel-file">
                         <input type="file" id="share-input" multiple style="display:none;" onchange="handleSendFilesPicked(this.files)">
                         <div class="drop-zone" id="send-drop-zone" onclick="document.getElementById('share-input').click()">
-                            <div style="font-size:2rem;">📂</div>
-                            <p style="color:#ddd; font-weight:600; font-size:0.88rem; margin-top:5px;">Drop Files Here or Click to Browse</p>
-                            <p id="selected-files-summary" style="color:var(--cyan); font-size:0.8rem; margin-top:6px;"></p>
+                            <div style="font-size:1.9rem;">📂</div>
+                            <p style="color:#ddd; font-weight:600; font-size:0.86rem; margin-top:4px;">Drop Files Here or Click to Browse</p>
+                            <p id="selected-files-summary" style="color:var(--cyan); font-size:0.78rem; margin-top:5px;"></p>
                         </div>
                     </div>
 
                     <!-- PANEL B: LINK PASTE -->
                     <div id="panel-link" style="display:none;">
                         <div class="link-box-wrap">
-                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                                <span style="font-size:0.78rem; color:var(--cyan); font-weight:700;">🔗 PASTE LINK(S)</span>
-                                <button type="button" class="btn-action btn-view" style="padding:4px 9px; font-size:0.72rem;" onclick="pasteLinkFromClipboard()">📋 PASTE</button>
+                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:7px;">
+                                <span style="font-size:0.75rem; color:var(--cyan); font-weight:700;">🔗 PASTE LINK(S)</span>
+                                <button type="button" class="btn-action btn-view" style="padding:4px 8px; font-size:0.7rem;" onclick="pasteLinkFromClipboard()">📋 PASTE</button>
                             </div>
-                            <textarea id="share-links-input" class="neon-input" rows="3" placeholder="https://youtube.com/...&#10;(Multiple links? One per line)"></textarea>
+                            <textarea id="share-links-input" class="neon-input" rows="2" placeholder="https://youtube.com/..."></textarea>
+                        </div>
+                    </div>
+
+                    <!-- PRO PERMANENT OPTIONS (ONLY IN PERMANENT MODE) -->
+                    <div id="perm-pro-options" style="display:none;">
+                        <div class="pro-opts-row">
+                            <span class="chip-toggle" id="chip-lock" onclick="toggleProOption('lock')">🔒 Password Lock</span>
+                            <span class="chip-toggle" id="chip-unwrap" onclick="toggleProOption('unwrap')">🎁 Gift Unwrap</span>
+                            <span class="chip-toggle" id="chip-redirect" style="display:none;" onclick="toggleProOption('redirect')">⚡ Direct Open</span>
+                        </div>
+                        <div id="password-input-wrap" style="display:none; margin-bottom:11px;">
+                            <input type="password" id="vault-password-input" class="neon-input" placeholder="Set optional password for this QR...">
                         </div>
                     </div>
 
@@ -863,67 +1045,60 @@ HTML_TEMPLATE = r"""
 
                     <!-- PROGRESS -->
                     <div id="processing-state" style="display:none; text-align:center;">
-                        <div class="blinking-text">⏳ CREATING QR...</div>
+                        <div class="blinking-text">⏳ UPLOADING TO VAULT...</div>
                         <div id="laptop-progress" class="progress-circle">
                             <div class="progress-circle-inner" id="laptop-progress-text">0%</div>
                         </div>
                     </div>
                 </div>
 
-                <!-- SAVED PERMANENT VAULTS MANAGER -->
+                <!-- SAVED PERMANENT VAULTS -->
                 <div class="box box-green">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-                        <h2 style="color:var(--green); margin:0; font-size:0.92rem;">♾️ SAVED PERMANENT QRs</h2>
-                        <button class="btn-action btn-view" style="padding:4px 9px; font-size:0.72rem;" onclick="loadPermanentVaults()">🔄</button>
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:9px;">
+                        <h2 style="color:var(--green); margin:0; font-size:0.9rem;">♾️ SAVED PERMANENT QRs</h2>
+                        <button class="btn-action btn-view" style="padding:4px 8px; font-size:0.7rem;" onclick="loadPermanentVaults()">🔄</button>
                     </div>
-                    <div id="permanent-vault-list" style="max-height:175px; overflow-y:auto; padding-right:3px;">
-                        <p style="color:#666; font-style:italic; font-size:0.84rem;">No permanent QRs yet.</p>
+                    <div id="permanent-vault-list" style="max-height:170px; overflow-y:auto; padding-right:3px;">
+                        <p style="color:#666; font-style:italic; font-size:0.82rem;">No permanent QRs yet.</p>
                     </div>
                 </div>
             </div>
 
-            <!-- RIGHT: COMPACT STYLED QR STUDIO -->
+            <!-- RIGHT: COMPACT 30-FRAME QR STUDIO + CUSTOM LOGO -->
             <div class="box box-cyan" id="qr-studio-box" style="text-align:center;">
-                <h2 style="color:var(--cyan);">🎨 STYLED QR STUDIO</h2>
+                <h2 style="color:var(--cyan);">🎨 QR STUDIO (30 FRAMES)</h2>
 
-                <div id="qr-placeholder" style="padding: 50px 15px; color:#666; font-style:italic; font-size:0.9rem;">
-                    Select a File or paste a Link and hit <b>Generate</b> to customize your QR frame!
+                <div id="qr-placeholder" style="padding: 55px 15px; color:#666; font-style:italic; font-size:0.88rem;">
+                    Select a File or Link and hit <b>Generate</b> to style your QR with 30 frames & custom center photo!
                 </div>
 
                 <div id="qr-share-section" style="display:none;">
-                    <div id="qr-mode-badge-wrap" style="margin-bottom:4px;"></div>
+                    <div id="qr-mode-badge-wrap" style="margin-bottom:4px; display:flex; gap:5px; justify-content:center; flex-wrap:wrap;"></div>
 
                     <div id="pin-wrapper" style="display:none;">
                         <div class="pin-display" id="send-pin" style="color:var(--orange);">****</div>
                     </div>
 
-                    <!-- 10 FRAME STYLE PILLS -->
-                    <div class="frame-pills">
-                        <button class="frame-pill active" data-frame="gift" onclick="selectFrame('gift', this)">🎁 Gift</button>
-                        <button class="frame-pill" data-frame="toffee" onclick="selectFrame('toffee', this)">🍬 Toffee</button>
-                        <button class="frame-pill" data-frame="love" onclick="selectFrame('love', this)">💌 Letter</button>
-                        <button class="frame-pill" data-frame="ticket" onclick="selectFrame('ticket', this)">🎟️ Ticket</button>
-                        <button class="frame-pill" data-frame="cyber" onclick="selectFrame('cyber', this)">⚡ Cyber</button>
-                        <button class="frame-pill" data-frame="gamer" onclick="selectFrame('gamer', this)">🎮 Gamer</button>
-                        <button class="frame-pill" data-frame="royal" onclick="selectFrame('royal', this)">👑 Royal</button>
-                        <button class="frame-pill" data-frame="phone" onclick="selectFrame('phone', this)">📱 Phone</button>
-                        <button class="frame-pill" data-frame="floral" onclick="selectFrame('floral', this)">🌸 Floral</button>
-                        <button class="frame-pill" data-frame="polaroid" onclick="selectFrame('polaroid', this)">📸 Polaroid</button>
-                    </div>
+                    <!-- 30 FRAMES SCROLLABLE TRAY -->
+                    <div class="frame-tray" id="frame-tray"></div>
 
-                    <!-- COMPACT CANVAS PREVIEW -->
+                    <!-- COMPACT CANVAS PREVIEW (HD ON DOWNLOAD) -->
                     <canvas id="styled-qr-canvas" width="600" height="600"></canvas>
 
-                    <!-- OPTIONAL QR TEXT TOGGLE -->
-                    <div class="opt-text-bar">
-                        <button type="button" class="opt-toggle-btn" id="opt-text-btn" onclick="toggleOptionalText()">✏️ Add Text on QR (Optional)</button>
-                    </div>
-                    <div id="opt-text-wrap" style="display:none; max-width:300px; margin:0 auto 8px;">
-                        <input type="text" id="qr-caption-input" class="neon-input" style="text-align:center; padding:7px 10px; font-size:0.84rem;" placeholder="Optional text (leave empty for clean QR)" maxlength="26" oninput="redrawStyledQR()">
+                    <!-- OPTIONAL TEXT + CUSTOM CENTER LOGO CONTROLS -->
+                    <input type="file" id="center-logo-input" accept="image/*" style="display:none;" onchange="handleCenterLogoPicked(this.files[0])">
+                    <div class="studio-mini-bar">
+                        <button type="button" class="opt-toggle-btn" id="opt-text-btn" onclick="toggleOptionalText()">✏️ Text (Optional)</button>
+                        <button type="button" class="opt-toggle-btn" id="logo-pick-btn" onclick="document.getElementById('center-logo-input').click()">🖼️ Center Photo</button>
+                        <button type="button" class="opt-toggle-btn" id="logo-clear-btn" style="display:none; border-color:#ff3b5c; color:#ff3b5c;" onclick="clearCenterLogo()">✖ Logo</button>
                     </div>
 
-                    <!-- ACTIONS -->
-                    <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-top:10px;">
+                    <div id="opt-text-wrap" style="display:none; max-width:290px; margin:0 auto 8px;">
+                        <input type="text" id="qr-caption-input" class="neon-input" style="text-align:center; padding:6px 10px; font-size:0.82rem;" placeholder="Optional text on QR" maxlength="26" oninput="redrawStyledQR()">
+                    </div>
+
+                    <!-- SAVE / SHARE / COPY -->
+                    <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-top:8px;">
                         <button class="btn-action btn-down" onclick="downloadStyledQR()">⬇️ SAVE HD</button>
                         <button class="btn-action btn-view" onclick="shareStyledQR()">🔗 SHARE</button>
                         <button class="btn-action" style="background:var(--purple); color:#fff;" onclick="copyCurrentVaultLink()">📋 COPY LINK</button>
@@ -939,9 +1114,58 @@ HTML_TEMPLATE = r"""
         let currentContentType = 'file';
         let selectedFilesList = [];
         let activeQRImage = null;
+        let activeLogoImage = null;
         let activeQRFrame = 'gift';
         let activeQRUrl = '';
         let activeQRMode = 'temp';
+
+        const proState = { lock: false, unwrap: false, redirect: false };
+
+        const FRAMES_LIST = [
+            ['gift', '🎁 Gift'],
+            ['toffee', '🍬 Toffee'],
+            ['chocolate', '🍫 Chocolate'],
+            ['coffee', '☕ Coffee'],
+            ['love', '💌 Letter'],
+            ['ticket', '🎟️ Ticket'],
+            ['cyber', '⚡ Cyber'],
+            ['gamer', '🎮 Gamer'],
+            ['royal', '👑 Royal'],
+            ['phone', '📱 Phone'],
+            ['floral', '🌸 Floral'],
+            ['polaroid', '📸 Polaroid'],
+            ['pizza', '🍕 Pizza'],
+            ['birthday', '🎂 Birthday'],
+            ['vinyl', '💿 Vinyl'],
+            ['galaxy', '🚀 Galaxy'],
+            ['film', '🎞️ Film'],
+            ['badge', '🪪 ID Card'],
+            ['card', '💳 Metal Card'],
+            ['music', '🎵 Music'],
+            ['beach', '🌴 Beach'],
+            ['butterfly', '🦋 Glow'],
+            ['fire', '🔥 Fire'],
+            ['ice', '❄️ Ice'],
+            ['diamond', '💎 Diamond'],
+            ['festive', '🪔 Festive'],
+            ['campus', '📓 Study'],
+            ['stamp', '📮 Stamp'],
+            ['rainbow', '🌈 Rainbow'],
+            ['minimal', '🖤 Minimal']
+        ];
+
+        // Populate 30 frame buttons
+        (function initFrameTray() {
+            const tray = document.getElementById('frame-tray');
+            FRAMES_LIST.forEach(([key, label]) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'frame-pill' + (key === activeQRFrame ? ' active' : '');
+                btn.textContent = label;
+                btn.onclick = () => selectFrame(key, btn);
+                tray.appendChild(btn);
+            });
+        })();
 
         socket.on('clear_files', () => {
             document.getElementById('file-list').innerHTML = '<p style="color:#555; font-style:italic;">Listening for files...</p>';
@@ -980,6 +1204,7 @@ HTML_TEMPLATE = r"""
             const box = document.getElementById('send-creator-box');
             const genBtn = document.getElementById('generate-qr-btn');
             const header = document.getElementById('send-header-title');
+            const proOpts = document.getElementById('perm-pro-options');
 
             if (mode === 'permanent') {
                 btnTemp.className = 'mode-btn';
@@ -989,6 +1214,7 @@ HTML_TEMPLATE = r"""
                 genBtn.style.background = 'linear-gradient(45deg, #00c853, #00f3ff)';
                 genBtn.style.color = '#000';
                 genBtn.innerText = '♾️ GENERATE PERMANENT QR';
+                proOpts.style.display = 'block';
             } else {
                 btnTemp.className = 'mode-btn active-temp';
                 btnPerm.className = 'mode-btn';
@@ -997,7 +1223,9 @@ HTML_TEMPLATE = r"""
                 genBtn.style.background = 'linear-gradient(45deg, var(--orange), var(--pink))';
                 genBtn.style.color = '#fff';
                 genBtn.innerText = '🚀 GENERATE ONE-TIME QR';
+                proOpts.style.display = 'none';
             }
+            updateRedirectChipVisibility();
         }
 
         function setContentType(type) {
@@ -1006,6 +1234,21 @@ HTML_TEMPLATE = r"""
             document.getElementById('tab-link').className = type === 'link' ? 'tab-btn active-tab' : 'tab-btn';
             document.getElementById('panel-file').style.display = type === 'file' ? 'block' : 'none';
             document.getElementById('panel-link').style.display = type === 'link' ? 'block' : 'none';
+            updateRedirectChipVisibility();
+        }
+
+        function updateRedirectChipVisibility() {
+            const chip = document.getElementById('chip-redirect');
+            chip.style.display = (currentShareMode === 'permanent' && currentContentType === 'link') ? 'inline-flex' : 'none';
+        }
+
+        function toggleProOption(key) {
+            proState[key] = !proState[key];
+            document.getElementById('chip-' + key).classList.toggle('on', proState[key]);
+            if (key === 'lock') {
+                document.getElementById('password-input-wrap').style.display = proState.lock ? 'block' : 'none';
+                if (proState.lock) document.getElementById('vault-password-input').focus();
+            }
         }
 
         async function pasteLinkFromClipboard() {
@@ -1024,34 +1267,47 @@ HTML_TEMPLATE = r"""
         function toggleOptionalText() {
             const wrap = document.getElementById('opt-text-wrap');
             const btn = document.getElementById('opt-text-btn');
-            const isHidden = wrap.style.display === 'none';
-            wrap.style.display = isHidden ? 'block' : 'none';
-            btn.classList.toggle('open', isHidden);
-            if (isHidden) {
-                document.getElementById('qr-caption-input').focus();
-            }
+            const show = wrap.style.display === 'none';
+            wrap.style.display = show ? 'block' : 'none';
+            btn.classList.toggle('open', show);
+            if (show) document.getElementById('qr-caption-input').focus();
         }
 
-        // DRAG & DROP HANDLERS
+        function handleCenterLogoPicked(file) {
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = e => {
+                const img = new Image();
+                img.onload = () => {
+                    activeLogoImage = img;
+                    document.getElementById('logo-pick-btn').classList.add('open');
+                    document.getElementById('logo-clear-btn').style.display = 'inline-block';
+                    redrawStyledQR();
+                };
+                img.src = e.target.result;
+            };
+            reader.readAsDataURL(file);
+        }
+
+        function clearCenterLogo() {
+            activeLogoImage = null;
+            document.getElementById('center-logo-input').value = '';
+            document.getElementById('logo-pick-btn').classList.remove('open');
+            document.getElementById('logo-clear-btn').style.display = 'none';
+            redrawStyledQR();
+        }
+
+        // DRAG & DROP
         const dropZone = document.getElementById('send-drop-zone');
-        ['dragenter', 'dragover'].forEach(evt => {
-            dropZone.addEventListener(evt, e => { e.preventDefault(); dropZone.classList.add('dragover'); });
-        });
-        ['dragleave', 'drop'].forEach(evt => {
-            dropZone.addEventListener(evt, e => { e.preventDefault(); dropZone.classList.remove('dragover'); });
-        });
-        dropZone.addEventListener('drop', e => {
-            if (e.dataTransfer.files && e.dataTransfer.files.length) {
-                handleSendFilesPicked(e.dataTransfer.files);
-            }
-        });
+        ['dragenter', 'dragover'].forEach(evt => dropZone.addEventListener(evt, e => { e.preventDefault(); dropZone.classList.add('dragover'); }));
+        ['dragleave', 'drop'].forEach(evt => dropZone.addEventListener(evt, e => { e.preventDefault(); dropZone.classList.remove('dragover'); }));
+        dropZone.addEventListener('drop', e => { if (e.dataTransfer.files?.length) handleSendFilesPicked(e.dataTransfer.files); });
 
         function handleSendFilesPicked(fileList) {
             selectedFilesList = Array.from(fileList);
             const summary = document.getElementById('selected-files-summary');
-            if (!selectedFilesList.length) {
-                summary.innerText = '';
-            } else {
+            if (!selectedFilesList.length) summary.innerText = '';
+            else {
                 const names = selectedFilesList.slice(0, 2).map(f => f.name).join(', ');
                 const extra = selectedFilesList.length > 2 ? ` +${selectedFilesList.length - 2} more` : '';
                 summary.innerText = `✅ ${selectedFilesList.length} file(s): ${names}${extra}`;
@@ -1060,15 +1316,8 @@ HTML_TEMPLATE = r"""
 
         function uploadToPhone() {
             const linksVal = document.getElementById('share-links-input').value.trim();
-
-            if (currentContentType === 'file' && !selectedFilesList.length) {
-                alert("Please drop or select a file first!");
-                return;
-            }
-            if (currentContentType === 'link' && !linksVal) {
-                alert("Please paste at least one link first!");
-                return;
-            }
+            if (currentContentType === 'file' && !selectedFilesList.length) return alert("Drop or select a file first!");
+            if (currentContentType === 'link' && !linksVal) return alert("Paste a link first!");
 
             const btn = document.getElementById('generate-qr-btn');
             const processState = document.getElementById('processing-state');
@@ -1082,71 +1331,53 @@ HTML_TEMPLATE = r"""
             fd.append('mode', currentShareMode);
             fd.append('content_type', currentContentType);
             fd.append('caption', document.getElementById('qr-caption-input').value.trim());
-            if (currentContentType === 'file') {
-                selectedFilesList.forEach(f => fd.append('files', f));
-            } else {
-                fd.append('links', linksVal);
+
+            if (currentShareMode === 'permanent') {
+                fd.append('password', proState.lock ? document.getElementById('vault-password-input').value.trim() : '');
+                fd.append('unwrap_anim', proState.unwrap ? '1' : '0');
+                fd.append('direct_redirect', (proState.redirect && currentContentType === 'link') ? '1' : '0');
             }
+
+            if (currentContentType === 'file') selectedFilesList.forEach(f => fd.append('files', f));
+            else fd.append('links', linksVal);
 
             const xhr = new XMLHttpRequest();
             xhr.open('POST', '/api/share_to_phone', true);
 
-            xhr.upload.onprogress = function(e) {
+            xhr.upload.onprogress = e => {
                 if (e.lengthComputable) {
-                    const percent = Math.round((e.loaded / e.total) * 100);
-                    progressText.innerText = percent + "%";
-                    progressContainer.style.background = `conic-gradient(var(--orange) ${percent}%, #222 ${percent}%)`;
+                    const p = Math.round((e.loaded / e.total) * 100);
+                    progressText.innerText = p + "%";
+                    progressContainer.style.background = `conic-gradient(var(--orange) ${p}%, #222 ${p}%)`;
                 }
             };
 
-            xhr.onload = function() {
+            xhr.onload = () => {
                 processState.style.display = 'none';
                 progressText.innerText = "0%";
                 progressContainer.style.background = `conic-gradient(var(--orange) 0%, #222 0%)`;
                 btn.style.display = 'block';
-
                 try {
                     const res = JSON.parse(xhr.responseText);
-                    if (xhr.status !== 200 || res.status !== 'success') {
-                        alert(res.msg || "Upload failed!");
-                        return;
-                    }
-
+                    if (xhr.status !== 200 || res.status !== 'success') return alert(res.msg || "Upload failed!");
                     showQRInStudio(res);
-
-                    // Clear inputs after generating
                     selectedFilesList = [];
                     document.getElementById('share-input').value = '';
                     document.getElementById('selected-files-summary').innerText = '';
                     document.getElementById('share-links-input').value = '';
-
-                    if (res.mode === 'permanent') {
-                        loadPermanentVaults();
-                    } else {
-                        socket.emit('notify_upload');
-                    }
-                } catch (err) {
-                    alert("Processing error! Please try again.");
-                }
+                    document.getElementById('vault-password-input').value = '';
+                    if (res.mode === 'permanent') loadPermanentVaults();
+                    else socket.emit('notify_upload');
+                } catch (err) { alert("Processing error!"); }
             };
-
-            xhr.onerror = function() {
-                processState.style.display = 'none';
-                btn.style.display = 'block';
-                alert("Network Error occurred!");
-            };
-
+            xhr.onerror = () => { processState.style.display = 'none'; btn.style.display = 'block'; alert("Network error!"); };
             xhr.send(fd);
         }
 
         function showQRInStudio(data) {
             activeQRUrl = data.url;
             activeQRMode = data.mode;
-
-            const capInput = document.getElementById('qr-caption-input');
-            if (typeof data.caption === 'string') {
-                capInput.value = data.caption;
-            }
+            if (typeof data.caption === 'string') document.getElementById('qr-caption-input').value = data.caption;
 
             document.getElementById('qr-placeholder').style.display = 'none';
             document.getElementById('qr-share-section').style.display = 'block';
@@ -1155,7 +1386,11 @@ HTML_TEMPLATE = r"""
             const pinWrap = document.getElementById('pin-wrapper');
 
             if (data.mode === 'permanent') {
-                badgeWrap.innerHTML = '<span class="badge badge-perm">♾️ PERMANENT QR</span>';
+                let badges = '<span class="badge badge-perm">♾️ PERMANENT</span>';
+                if (data.locked) badges += '<span class="badge badge-temp">🔒 LOCKED</span>';
+                if (data.unwrap) badges += '<span class="badge badge-cloud">🎁 UNWRAP</span>';
+                if (data.direct) badges += '<span class="badge badge-cloud">⚡ DIRECT</span>';
+                badgeWrap.innerHTML = badges;
                 pinWrap.style.display = 'none';
             } else {
                 badgeWrap.innerHTML = '<span class="badge badge-temp">⏱️ ONE-TIME (60s)</span>';
@@ -1164,10 +1399,7 @@ HTML_TEMPLATE = r"""
             }
 
             const img = new Image();
-            img.onload = () => {
-                activeQRImage = img;
-                redrawStyledQR();
-            };
+            img.onload = () => { activeQRImage = img; redrawStyledQR(); };
             img.src = data.qr;
         }
 
@@ -1178,11 +1410,10 @@ HTML_TEMPLATE = r"""
             redrawStyledQR();
         }
 
-        // ============== 10 STYLED QR CANVAS FRAMES ==============
+        // ============== CANVAS HELPERS + CENTER LOGO ENGINE ==============
         function drawRoundRect(ctx, x, y, w, h, r) {
             ctx.beginPath();
-            ctx.moveTo(x + r, y);
-            ctx.lineTo(x + w - r, y);
+            ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y);
             ctx.quadraticCurveTo(x + w, y, x + w, y + r);
             ctx.lineTo(x + w, y + h - r);
             ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
@@ -1193,107 +1424,292 @@ HTML_TEMPLATE = r"""
             ctx.closePath();
         }
 
+        // Draws QR + optional center photo (center-cropped circle/rounded badge)
+        function drawQRWithLogo(ctx, qrImg, x, y, size) {
+            ctx.drawImage(qrImg, x, y, size, size);
+            if (!activeLogoImage) return;
+
+            const box = Math.round(size * 0.24);
+            const cx = x + size / 2;
+            const cy = y + size / 2;
+            const pad = 6;
+
+            // White backing for instant QR scan contrast
+            ctx.save();
+            ctx.shadowColor = 'rgba(0,0,0,0.28)';
+            ctx.shadowBlur = 10;
+            drawRoundRect(ctx, cx - box/2 - pad, cy - box/2 - pad, box + pad*2, box + pad*2, 16);
+            ctx.fillStyle = '#ffffff';
+            ctx.fill();
+            ctx.restore();
+
+            // Center-crop image inside rounded square
+            ctx.save();
+            drawRoundRect(ctx, cx - box/2, cy - box/2, box, box, 12);
+            ctx.clip();
+            const iw = activeLogoImage.width, ih = activeLogoImage.height;
+            const scale = Math.max(box / iw, box / ih);
+            const dw = iw * scale, dh = ih * scale;
+            ctx.drawImage(activeLogoImage, cx - dw/2, cy - dh/2, dw, dh);
+            ctx.restore();
+
+            ctx.lineWidth = 2.5;
+            ctx.strokeStyle = '#0b0b18';
+            drawRoundRect(ctx, cx - box/2, cy - box/2, box, box, 12);
+            ctx.stroke();
+        }
+
+        // Reusable stylized themed card builder for crisp vector frames
+        function drawThemeCard(ctx, W, H, qrImg, label, cfg) {
+            const bg = ctx.createLinearGradient(0, 0, W, H);
+            cfg.bg.forEach((c, i) => bg.addColorStop(i / (cfg.bg.length - 1), c));
+            ctx.fillStyle = bg;
+            ctx.fillRect(0, 0, W, H);
+
+            // Optional background pattern
+            if (cfg.pattern === 'dots') {
+                ctx.fillStyle = 'rgba(255,255,255,0.12)';
+                for (let x = 25; x < W; x += 36)
+                    for (let y = 25; y < H; y += 36) { ctx.beginPath(); ctx.arc(x, y, 3, 0, Math.PI*2); ctx.fill(); }
+            } else if (cfg.pattern === 'stars') {
+                ctx.fillStyle = 'rgba(255,255,255,0.75)';
+                for (let i = 0; i < 45; i++) {
+                    const sx = (i * 97) % W, sy = (i * 131) % H, sr = (i % 3) + 1.2;
+                    ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI*2); ctx.fill();
+                }
+            } else if (cfg.pattern === 'stripes') {
+                ctx.strokeStyle = 'rgba(255,255,255,0.10)'; ctx.lineWidth = 16;
+                for (let i = -H; i < W + H; i += 48) { ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i + H, H); ctx.stroke(); }
+            } else if (cfg.pattern === 'waves') {
+                ctx.fillStyle = 'rgba(255,255,255,0.16)';
+                ctx.beginPath(); ctx.moveTo(0, H-120);
+                ctx.bezierCurveTo(W*0.33, H-180, W*0.66, H-60, W, H-130);
+                ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath(); ctx.fill();
+            }
+
+            // Outer glowing border
+            ctx.save();
+            if (cfg.glow) { ctx.shadowColor = cfg.accent; ctx.shadowBlur = 22; }
+            ctx.strokeStyle = cfg.accent; ctx.lineWidth = cfg.borderW || 6;
+            drawRoundRect(ctx, 24, 24, W - 48, H - 48, 28);
+            ctx.stroke();
+            ctx.restore();
+
+            // Corner emojis / icons
+            if (cfg.corners) {
+                ctx.font = '38px Segoe UI'; ctx.textAlign = 'center';
+                ctx.fillText(cfg.corners[0], 68, 78);
+                ctx.fillText(cfg.corners[1], W - 68, 78);
+                ctx.fillText(cfg.corners[2], 68, H - 46);
+                ctx.fillText(cfg.corners[3], W - 68, H - 46);
+            }
+
+            // Header title
+            if (cfg.header) {
+                ctx.fillStyle = cfg.headerColor || cfg.accent;
+                ctx.font = '900 24px Segoe UI, sans-serif'; ctx.textAlign = 'center';
+                ctx.fillText(cfg.header, W/2, 82);
+            }
+
+            // White QR Card
+            const qy = cfg.header ? 115 : 108;
+            ctx.save();
+            ctx.shadowColor = 'rgba(0,0,0,0.4)'; ctx.shadowBlur = 24; ctx.shadowOffsetY = 8;
+            drawRoundRect(ctx, 115, qy, 370, 370, 24);
+            ctx.fillStyle = '#ffffff'; ctx.fill();
+            ctx.restore();
+            ctx.lineWidth = 4; ctx.strokeStyle = cfg.accent;
+            drawRoundRect(ctx, 115, qy, 370, 370, 24); ctx.stroke();
+
+            drawQRWithLogo(ctx, qrImg, 137, qy + 22, 326);
+
+            // Optional bottom caption
+            if (label) {
+                drawRoundRect(ctx, 82, qy + 402, 436, 76, 18);
+                ctx.fillStyle = cfg.pillBg || 'rgba(0,0,0,0.72)'; ctx.fill();
+                ctx.lineWidth = 2.5; ctx.strokeStyle = cfg.accent; ctx.stroke();
+                ctx.fillStyle = cfg.pillText || '#ffffff';
+                ctx.font = '900 27px Segoe UI, sans-serif'; ctx.textAlign = 'center';
+                ctx.fillText((cfg.icon ? cfg.icon + ' ' : '') + label, W/2, qy + 449);
+            }
+        }
+
         function redrawStyledQR() {
             if (!activeQRImage) return;
             const canvas = document.getElementById('styled-qr-canvas');
             const ctx = canvas.getContext('2d');
             const label = document.getElementById('qr-caption-input').value.trim().slice(0, 26);
+            const H600 = label ? 660 : 590;
 
             switch (activeQRFrame) {
                 case 'gift':
-                    canvas.width = 600; canvas.height = label ? 690 : 600;
-                    drawGiftFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
-                    break;
+                    canvas.width = 600; canvas.height = label ? 685 : 595;
+                    drawGiftFrame(ctx, canvas.width, canvas.height, activeQRImage, label); break;
                 case 'toffee':
                     canvas.width = 760; canvas.height = 460;
-                    drawToffeeFrame(ctx, 760, 460, activeQRImage, label);
-                    break;
+                    drawToffeeFrame(ctx, 760, 460, activeQRImage, label); break;
+                case 'chocolate':
+                    canvas.width = 600; canvas.height = label ? 700 : 620;
+                    drawChocolateFrame(ctx, canvas.width, canvas.height, activeQRImage, label); break;
+                case 'coffee':
+                    canvas.width = 600; canvas.height = 700;
+                    drawCoffeeFrame(ctx, 600, 700, activeQRImage, label); break;
                 case 'love':
-                    canvas.width = 600; canvas.height = label ? 680 : 610;
-                    drawLoveFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
-                    break;
+                    canvas.width = 600; canvas.height = label ? 675 : 600;
+                    drawLoveFrame(ctx, canvas.width, canvas.height, activeQRImage, label); break;
                 case 'ticket':
                     canvas.width = 740; canvas.height = 440;
-                    drawTicketFrame(ctx, 740, 440, activeQRImage, label);
-                    break;
-                case 'cyber':
-                    canvas.width = 600; canvas.height = label ? 680 : 600;
-                    drawCyberFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
-                    break;
-                case 'gamer':
-                    canvas.width = 600; canvas.height = label ? 680 : 600;
-                    drawGamerFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
-                    break;
-                case 'royal':
-                    canvas.width = 600; canvas.height = label ? 680 : 600;
-                    drawRoyalFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
-                    break;
+                    drawTicketFrame(ctx, 740, 440, activeQRImage, label); break;
                 case 'phone':
                     canvas.width = 520; canvas.height = 700;
-                    drawPhoneFrame(ctx, 520, 700, activeQRImage, label);
-                    break;
-                case 'floral':
-                    canvas.width = 600; canvas.height = label ? 680 : 600;
-                    drawFloralFrame(ctx, canvas.width, canvas.height, activeQRImage, label);
-                    break;
+                    drawPhoneFrame(ctx, 520, 700, activeQRImage, label); break;
                 case 'polaroid':
                     canvas.width = 600; canvas.height = 700;
-                    drawPolaroidFrame(ctx, 600, 700, activeQRImage, label);
-                    break;
+                    drawPolaroidFrame(ctx, 600, 700, activeQRImage, label); break;
+                case 'vinyl':
+                    canvas.width = 620; canvas.height = label ? 680 : 620;
+                    drawVinylFrame(ctx, canvas.width, canvas.height, activeQRImage, label); break;
+                case 'film':
+                    canvas.width = 600; canvas.height = label ? 680 : 600;
+                    drawFilmFrame(ctx, canvas.width, canvas.height, activeQRImage, label); break;
+                case 'card':
+                    canvas.width = 740; canvas.height = 460;
+                    drawCreditCardFrame(ctx, 740, 460, activeQRImage, label); break;
+                case 'music':
+                    canvas.width = 580; canvas.height = 700;
+                    drawMusicPlayerFrame(ctx, 580, 700, activeQRImage, label); break;
+                case 'badge':
+                    canvas.width = 560; canvas.height = 700;
+                    drawIdBadgeFrame(ctx, 560, 700, activeQRImage, label); break;
+                case 'campus':
+                    canvas.width = 600; canvas.height = label ? 680 : 600;
+                    drawNotebookFrame(ctx, canvas.width, canvas.height, activeQRImage, label); break;
+                case 'stamp':
+                    canvas.width = 600; canvas.height = label ? 680 : 600;
+                    drawStampFrame(ctx, canvas.width, canvas.height, activeQRImage, label); break;
+                case 'pizza':
+                    canvas.width = 600; canvas.height = label ? 680 : 600;
+                    drawPizzaBoxFrame(ctx, canvas.width, canvas.height, activeQRImage, label); break;
+
+                // 14 Crisp Vector-Themed Frames
+                case 'cyber':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#060612', '#0b1429'], accent: activeQRMode === 'permanent' ? '#00ff66' : '#00f3ff',
+                        glow: true, pattern: 'dots', header: '⚡ CYBER VAULT ⚡', icon: '⚡'
+                    }); break;
+                case 'gamer':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#0f0524', '#1d0738', '#081b2e'], accent: '#ff007f',
+                        glow: true, pattern: 'stripes', header: '🎮 PLAYER ONE READY', corners: ['🎮','⚡','🕹️','🔥'], icon: '🎮'
+                    }); break;
+                case 'royal':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#0e0b14', '#261b08'], accent: '#ffd700',
+                        glow: true, header: '👑 ROYAL VIP VAULT 👑', icon: '👑', pillText: '#ffe57f'
+                    }); break;
+                case 'floral':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#fbc2eb', '#a6c1ee', '#fde2e4'], accent: '#ffffff',
+                        corners: ['🌸','✨','✨','🌸'], pillBg: 'rgba(80,35,100,0.85)', icon: '🌸'
+                    }); break;
+                case 'birthday':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#ff512f', '#dd2476', '#8e2de2'], accent: '#ffe57f',
+                        pattern: 'dots', header: '🎂 HAPPY SURPRISE! 🎉', corners: ['🎈','🎊','🎁','🎈'], icon: '🎂'
+                    }); break;
+                case 'galaxy':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#04020f', '#1c0f45', '#0a244d'], accent: '#b388ff',
+                        glow: true, pattern: 'stars', header: '🚀 COSMIC DROP 🪐', corners: ['✨','🪐','🌟','🚀'], icon: '🚀'
+                    }); break;
+                case 'beach':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#ff7e5f', '#feb47b', '#00b4db'], accent: '#fff59d',
+                        pattern: 'waves', header: '🌴 SUMMER VIBES ☀️', corners: ['☀️','🌴','🐚','🌊'], icon: '🌴'
+                    }); break;
+                case 'butterfly':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#1b0a3d', '#5c166e', '#0e4f78'], accent: '#64ffda',
+                        glow: true, pattern: 'stars', corners: ['🦋','✨','✨','🦋'], icon: '🦋'
+                    }); break;
+                case 'fire':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#1a0404', '#7a0c0c', '#ff5e00'], accent: '#ffae00',
+                        glow: true, pattern: 'stripes', header: '🔥 HOT DROP 🔥', corners: ['🔥','💥','💥','🔥'], icon: '🔥'
+                    }); break;
+                case 'ice':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#0a192f', '#1d5b79', '#88d8f7'], accent: '#e0f7fa',
+                        glow: true, pattern: 'dots', header: '❄️ FROST VAULT ❄️', corners: ['❄️','🧊','🧊','❄️'], icon: '❄️'
+                    }); break;
+                case 'diamond':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#0d1117', '#1e2a3a', '#0c2d48'], accent: '#7df9ff',
+                        glow: true, pattern: 'stars', header: '💎 DIAMOND EDITION 💎', corners: ['💎','✨','✨','💎'], icon: '💎'
+                    }); break;
+                case 'festive':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#3b0014', '#8f0f2e', '#d97706'], accent: '#ffd700',
+                        glow: true, pattern: 'dots', header: '🪔 FESTIVE SPECIAL 🪔', corners: ['🪔','✨','✨','🪔'], icon: '🪔'
+                    }); break;
+                case 'rainbow':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#ff007f', '#ff9900', '#00e676', '#00b0ff', '#9d00ff'], accent: '#ffffff',
+                        pattern: 'stripes', header: '🌈 RAINBOW POP 🌈', icon: '🌈'
+                    }); break;
+                case 'minimal':
+                    canvas.width = 600; canvas.height = H600;
+                    drawThemeCard(ctx, 600, H600, activeQRImage, label, {
+                        bg: ['#101014', '#181820'], accent: '#e4e4e7', borderW: 3,
+                        pillBg: '#22222c', icon: ''
+                    }); break;
             }
         }
 
         // 1. GIFT WRAPPER
         function drawGiftFrame(ctx, W, H, qrImg, label) {
             const bg = ctx.createLinearGradient(0, 0, W, H);
-            bg.addColorStop(0, '#c81d4e');
-            bg.addColorStop(0.5, '#ff2a6d');
-            bg.addColorStop(1, '#7b1fa2');
-            ctx.fillStyle = bg;
-            ctx.fillRect(0, 0, W, H);
-
-            ctx.save();
-            ctx.strokeStyle = 'rgba(255,255,255,0.10)';
-            ctx.lineWidth = 18;
-            for (let i = -H; i < W + H; i += 55) {
-                ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i + H, H); ctx.stroke();
-            }
-            ctx.restore();
+            bg.addColorStop(0, '#c81d4e'); bg.addColorStop(0.5, '#ff2a6d'); bg.addColorStop(1, '#7b1fa2');
+            ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+            ctx.strokeStyle = 'rgba(255,255,255,0.10)'; ctx.lineWidth = 18;
+            for (let i = -H; i < W + H; i += 55) { ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i + H, H); ctx.stroke(); }
 
             const ribV = ctx.createLinearGradient(W/2 - 34, 0, W/2 + 34, 0);
             ribV.addColorStop(0, '#b8860b'); ribV.addColorStop(0.5, '#ffe57f'); ribV.addColorStop(1, '#b8860b');
-            ctx.fillStyle = ribV;
-            ctx.fillRect(W/2 - 34, 0, 68, H);
+            ctx.fillStyle = ribV; ctx.fillRect(W/2 - 34, 0, 68, H);
+            ctx.fillRect(0, 312, W, 60);
 
-            const ribH = ctx.createLinearGradient(0, 310, 0, 375);
-            ribH.addColorStop(0, '#b8860b'); ribH.addColorStop(0.5, '#ffe57f'); ribH.addColorStop(1, '#b8860b');
-            ctx.fillStyle = ribH;
-            ctx.fillRect(0, 312, W, 62);
-
-            // Bow
-            ctx.save();
-            ctx.translate(W/2, 92);
+            ctx.save(); ctx.translate(W/2, 92);
             ctx.fillStyle = '#ffd54f'; ctx.strokeStyle = '#ffab00'; ctx.lineWidth = 5;
             ctx.beginPath(); ctx.moveTo(0,0); ctx.bezierCurveTo(-125,-85,-140,52,0,14); ctx.fill(); ctx.stroke();
             ctx.beginPath(); ctx.moveTo(0,0); ctx.bezierCurveTo(125,-85,140,52,0,14); ctx.fill(); ctx.stroke();
             drawRoundRect(ctx, -25, -18, 50, 44, 14); ctx.fillStyle = '#ffca28'; ctx.fill(); ctx.stroke();
             ctx.restore();
 
-            // QR Card
-            ctx.save();
-            ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowBlur = 26; ctx.shadowOffsetY = 10;
-            drawRoundRect(ctx, 115, 160, 370, 370, 26);
-            ctx.fillStyle = '#ffffff'; ctx.fill();
-            ctx.restore();
+            ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowBlur = 26;
+            drawRoundRect(ctx, 115, 160, 370, 370, 26); ctx.fillStyle = '#fff'; ctx.fill(); ctx.restore();
             ctx.lineWidth = 6; ctx.strokeStyle = '#ffd700';
             drawRoundRect(ctx, 115, 160, 370, 370, 26); ctx.stroke();
-            ctx.drawImage(qrImg, 138, 183, 324, 324);
+            drawQRWithLogo(ctx, qrImg, 138, 183, 324);
 
             if (label) {
                 drawRoundRect(ctx, 85, 565, 430, 82, 18);
-                ctx.fillStyle = 'rgba(15, 10, 25, 0.9)'; ctx.fill();
+                ctx.fillStyle = 'rgba(15,10,25,0.9)'; ctx.fill();
                 ctx.lineWidth = 3; ctx.strokeStyle = '#ffd700'; ctx.stroke();
-                ctx.fillStyle = '#ffffff'; ctx.font = '900 28px Segoe UI, sans-serif'; ctx.textAlign = 'center';
+                ctx.fillStyle = '#fff'; ctx.font = '900 28px Segoe UI'; ctx.textAlign = 'center';
                 ctx.fillText('🎁 ' + label, W/2, 616);
             }
         }
@@ -1303,381 +1719,360 @@ HTML_TEMPLATE = r"""
             const bg = ctx.createRadialGradient(W/2, H/2, 60, W/2, H/2, 450);
             bg.addColorStop(0, '#1e0b36'); bg.addColorStop(1, '#07040e');
             ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
-
             const candyGrad = ctx.createLinearGradient(0, 60, 0, H - 60);
             candyGrad.addColorStop(0, '#ff007f'); candyGrad.addColorStop(0.5, '#ff8a00'); candyGrad.addColorStop(1, '#ff007f');
-
-            // Left & Right twisted ends
-            [[155, 35, 55, 25], [W-155, W-35, W-55, W-25]].forEach(([x0, x1, x2, x3]) => {
-                ctx.beginPath();
-                ctx.moveTo(x0, 185); ctx.lineTo(x1, 90); ctx.lineTo(x2, 140); ctx.lineTo(x3, 185);
-                ctx.lineTo(x2, 230); ctx.lineTo(x3, 275); ctx.lineTo(x2, 325); ctx.lineTo(x1, 370);
-                ctx.lineTo(x0, 275); ctx.closePath();
-                ctx.fillStyle = candyGrad; ctx.fill();
-                ctx.lineWidth = 4; ctx.strokeStyle = '#ffd700'; ctx.stroke();
+            [[155,35,55,25],[W-155,W-35,W-55,W-25]].forEach(([x0,x1,x2,x3]) => {
+                ctx.beginPath(); ctx.moveTo(x0,185); ctx.lineTo(x1,90); ctx.lineTo(x2,140); ctx.lineTo(x3,185);
+                ctx.lineTo(x2,230); ctx.lineTo(x3,275); ctx.lineTo(x2,325); ctx.lineTo(x1,370); ctx.lineTo(x0,275);
+                ctx.closePath(); ctx.fillStyle = candyGrad; ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = '#ffd700'; ctx.stroke();
             });
-
-            ctx.save();
-            ctx.shadowColor = 'rgba(255,0,127,0.5)'; ctx.shadowBlur = 28;
             drawRoundRect(ctx, 145, 45, W - 290, H - 90, 72);
-            const bodyGrad = ctx.createLinearGradient(145, 45, W - 145, H - 45);
-            bodyGrad.addColorStop(0, '#ff1e8e'); bodyGrad.addColorStop(0.5, '#ff7b00'); bodyGrad.addColorStop(1, '#9d00ff');
-            ctx.fillStyle = bodyGrad; ctx.fill();
-            ctx.restore();
-
-            ctx.save();
-            drawRoundRect(ctx, 145, 45, W - 290, H - 90, 72); ctx.clip();
-            ctx.fillStyle = 'rgba(255,255,255,0.14)';
-            for (let x = 80; x < W; x += 62) {
-                ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + 26, 0); ctx.lineTo(x - 100, H); ctx.lineTo(x - 126, H); ctx.closePath(); ctx.fill();
-            }
-            ctx.restore();
-
-            drawRoundRect(ctx, 145, 45, W - 290, H - 90, 72);
+            const bGrad = ctx.createLinearGradient(145, 45, W - 145, H - 45);
+            bGrad.addColorStop(0, '#ff1e8e'); bGrad.addColorStop(0.5, '#ff7b00'); bGrad.addColorStop(1, '#9d00ff');
+            ctx.fillStyle = bGrad; ctx.fill();
             ctx.lineWidth = 6; ctx.strokeStyle = '#ffd700'; ctx.stroke();
-
-            const qrY = label ? 68 : 96;
-            const qrS = label ? 256 : 268;
-            drawRoundRect(ctx, (W - qrS)/2, qrY, qrS, qrS, 22);
-            ctx.fillStyle = '#ffffff'; ctx.fill();
-            ctx.drawImage(qrImg, (W - qrS)/2 + 16, qrY + 16, qrS - 32, qrS - 32);
-
+            const qrY = label ? 68 : 96, qrS = label ? 256 : 268;
+            drawRoundRect(ctx, (W - qrS)/2, qrY, qrS, qrS, 22); ctx.fillStyle = '#fff'; ctx.fill();
+            drawQRWithLogo(ctx, qrImg, (W - qrS)/2 + 16, qrY + 16, qrS - 32);
             if (label) {
-                drawRoundRect(ctx, 200, 342, 360, 48, 24);
-                ctx.fillStyle = 'rgba(10,5,20,0.86)'; ctx.fill();
-                ctx.fillStyle = '#fff'; ctx.font = '900 22px Segoe UI, sans-serif'; ctx.textAlign = 'center';
+                drawRoundRect(ctx, 200, 342, 360, 48, 24); ctx.fillStyle = 'rgba(10,5,20,0.86)'; ctx.fill();
+                ctx.fillStyle = '#fff'; ctx.font = '900 22px Segoe UI'; ctx.textAlign = 'center';
                 ctx.fillText('🍬 ' + label, W/2, 374);
             }
         }
 
-        // 3. LOVE LETTER / ENVELOPE
+        // 3. CHOCOLATE BAR (NEW!)
+        function drawChocolateFrame(ctx, W, H, qrImg, label) {
+            // Rich cocoa bar background
+            ctx.fillStyle = '#2d140a'; ctx.fillRect(0, 0, W, H);
+            // Draw 3D chocolate grid blocks
+            const cols = 4, rows = 5, cw = W / cols, ch = H / rows;
+            for (let r = 0; r < rows; r++) {
+                for (let c = 0; c < cols; c++) {
+                    const x = c * cw + 6, y = r * ch + 6, w = cw - 12, h = ch - 12;
+                    ctx.fillStyle = '#4e2312'; drawRoundRect(ctx, x, y, w, h, 10); ctx.fill();
+                    // Bevel highlight
+                    ctx.fillStyle = '#6b321b'; drawRoundRect(ctx, x + 10, y + 10, w - 20, h - 20, 6); ctx.fill();
+                    ctx.strokeStyle = '#36160a'; ctx.lineWidth = 3; drawRoundRect(ctx, x + 10, y + 10, w - 20, h - 20, 6); ctx.stroke();
+                }
+            }
+            // Golden Foil Peel Strip at Top & Bottom
+            const gold = ctx.createLinearGradient(0, 0, W, 0);
+            gold.addColorStop(0, '#b8860b'); gold.addColorStop(0.5, '#fff0a6'); gold.addColorStop(1, '#b8860b');
+            ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(W, 0); ctx.lineTo(W, 95);
+            for (let x = W; x >= 0; x -= 40) ctx.lineTo(x, (x % 80 === 0) ? 75 : 102);
+            ctx.closePath(); ctx.fillStyle = gold; ctx.fill();
+
+            // Purple Dairy-Silk Wrapper Band in Middle
+            const wrapGrad = ctx.createLinearGradient(0, 120, W, 560);
+            wrapGrad.addColorStop(0, '#4a148c'); wrapGrad.addColorStop(0.5, '#7b1fa2'); wrapGrad.addColorStop(1, '#311b92');
+            ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 24;
+            drawRoundRect(ctx, 52, 118, W - 104, label ? 535 : 445, 26);
+            ctx.fillStyle = wrapGrad; ctx.fill(); ctx.restore();
+            ctx.lineWidth = 5; ctx.strokeStyle = gold; ctx.stroke();
+
+            ctx.fillStyle = '#ffe57f'; ctx.font = 'italic 900 26px Georgia, serif'; ctx.textAlign = 'center';
+            ctx.fillText('🍫 SWEET SURPRISE 🍫', W/2, 160);
+
+            drawRoundRect(ctx, 115, 180, 370, 370, 22); ctx.fillStyle = '#fff'; ctx.fill();
+            drawQRWithLogo(ctx, qrImg, 137, 202, 326);
+
+            if (label) {
+                ctx.fillStyle = '#ffffff'; ctx.font = '900 28px Segoe UI'; ctx.fillText(label, W/2, 612);
+            }
+        }
+
+        // 4. COFFEE CUP (NEW!)
+        function drawCoffeeFrame(ctx, W, H, qrImg, label) {
+            const bg = ctx.createLinearGradient(0, 0, W, H);
+            bg.addColorStop(0, '#1e130c'); bg.addColorStop(1, '#4a2c1d');
+            ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+            // Rising Steam Wisp Curves
+            ctx.strokeStyle = 'rgba(255, 235, 205, 0.45)'; ctx.lineWidth = 7; ctx.lineCap = 'round';
+            [230, 300, 370].forEach((sx, idx) => {
+                ctx.beginPath();
+                ctx.moveTo(sx, 115);
+                ctx.bezierCurveTo(sx - 24, 85, sx + 24, 55, sx, 25 + idx * 6);
+                ctx.stroke();
+            });
+
+            // White Coffee Cup Lid
+            drawRoundRect(ctx, 90, 125, 420, 44, 18); ctx.fillStyle = '#f5ebe0'; ctx.fill();
+            drawRoundRect(ctx, 115, 106, 370, 26, 10); ctx.fillStyle = '#e3d5ca'; ctx.fill();
+
+            // Tapered Cup Body
+            ctx.beginPath();
+            ctx.moveTo(110, 169); ctx.lineTo(490, 169); ctx.lineTo(445, 650); ctx.lineTo(155, 650);
+            ctx.closePath(); ctx.fillStyle = '#f5ebe0'; ctx.fill();
+
+            // Kraft Brown Cup Sleeve
+            ctx.beginPath();
+            ctx.moveTo(118, 220); ctx.lineTo(482, 220); ctx.lineTo(454, 580); ctx.lineTo(146, 580);
+            ctx.closePath();
+            const sleeve = ctx.createLinearGradient(118, 220, 482, 580);
+            sleeve.addColorStop(0, '#b07d52'); sleeve.addColorStop(0.5, '#c89b6e'); sleeve.addColorStop(1, '#8c5a32');
+            ctx.fillStyle = sleeve; ctx.fill();
+            ctx.lineWidth = 4; ctx.strokeStyle = '#5c3a21'; ctx.stroke();
+
+            // White QR Badge on Coffee Sleeve
+            drawRoundRect(ctx, 168, 245, 264, 264, 18); ctx.fillStyle = '#fff'; ctx.fill();
+            drawQRWithLogo(ctx, qrImg, 182, 259, 236);
+
+            // Sleeve Text
+            ctx.fillStyle = '#2d140a'; ctx.font = '900 24px Georgia, serif'; ctx.textAlign = 'center';
+            ctx.fillText(label ? '☕ ' + label : '☕ SCAN & SIP', W/2, 552);
+        }
+
+        // 5. LOVE LETTER
         function drawLoveFrame(ctx, W, H, qrImg, label) {
             const bg = ctx.createLinearGradient(0, 0, W, H);
             bg.addColorStop(0, '#ff758c'); bg.addColorStop(1, '#ff7eb3');
             ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
-
-            // Soft cream envelope body
-            ctx.save();
-            ctx.shadowColor = 'rgba(120, 0, 45, 0.35)'; ctx.shadowBlur = 30; ctx.shadowOffsetY = 12;
-            drawRoundRect(ctx, 48, 85, W - 96, H - 130, 26);
-            ctx.fillStyle = '#fff5f7'; ctx.fill();
-            ctx.restore();
-
-            // Envelope top V-flap
-            ctx.beginPath();
-            ctx.moveTo(52, 95); ctx.lineTo(W/2, 235); ctx.lineTo(W - 52, 95); ctx.closePath();
+            drawRoundRect(ctx, 48, 85, W - 96, H - 130, 26); ctx.fillStyle = '#fff5f7'; ctx.fill();
+            ctx.beginPath(); ctx.moveTo(52, 95); ctx.lineTo(W/2, 230); ctx.lineTo(W - 52, 95); ctx.closePath();
             ctx.fillStyle = '#ffd1dc'; ctx.fill();
-            ctx.lineWidth = 3; ctx.strokeStyle = '#ff9eb5'; ctx.stroke();
-
-            // Wax heart seal
-            ctx.beginPath();
-            ctx.arc(W/2, 108, 34, 0, Math.PI * 2);
-            ctx.fillStyle = '#e6194b'; ctx.fill();
-            ctx.font = '32px Segoe UI'; ctx.textAlign = 'center';
-            ctx.fillText('💌', W/2, 119);
-
-            // QR Card
-            drawRoundRect(ctx, 115, 168, 370, 370, 22);
-            ctx.fillStyle = '#ffffff'; ctx.fill();
+            ctx.beginPath(); ctx.arc(W/2, 108, 34, 0, Math.PI * 2); ctx.fillStyle = '#e6194b'; ctx.fill();
+            ctx.font = '32px Segoe UI'; ctx.textAlign = 'center'; ctx.fillText('💌', W/2, 119);
+            drawRoundRect(ctx, 115, 166, 370, 370, 22); ctx.fillStyle = '#fff'; ctx.fill();
             ctx.lineWidth = 4; ctx.strokeStyle = '#ff4d79'; ctx.stroke();
-            ctx.drawImage(qrImg, 138, 191, 324, 324);
-
-            if (label) {
-                ctx.fillStyle = '#b80f3e';
-                ctx.font = 'italic 900 30px Georgia, serif';
-                ctx.textAlign = 'center';
-                ctx.fillText('❤️ ' + label + ' ❤️', W/2, 602);
-            }
+            drawQRWithLogo(ctx, qrImg, 138, 189, 324);
+            if (label) { ctx.fillStyle = '#b80f3e'; ctx.font = 'italic 900 29px Georgia, serif'; ctx.fillText('❤️ ' + label + ' ❤️', W/2, 600); }
         }
 
-        // 4. VIP CONCERT / CINEMA TICKET
+        // 6. VIP TICKET
         function drawTicketFrame(ctx, W, H, qrImg, label) {
             ctx.fillStyle = '#090914'; ctx.fillRect(0, 0, W, H);
-
-            // Ticket shape with side cutouts
-            ctx.save();
-            ctx.shadowColor = 'rgba(255, 200, 0, 0.35)'; ctx.shadowBlur = 24;
             const tGrad = ctx.createLinearGradient(35, 40, W - 35, H - 40);
             tGrad.addColorStop(0, '#ff9a00'); tGrad.addColorStop(0.5, '#ff2e63'); tGrad.addColorStop(1, '#6a00ff');
-            drawRoundRect(ctx, 36, 40, W - 72, H - 80, 24);
-            ctx.fillStyle = tGrad; ctx.fill();
-            ctx.restore();
-
-            // Side notches
+            drawRoundRect(ctx, 36, 40, W - 72, H - 80, 24); ctx.fillStyle = tGrad; ctx.fill();
             ctx.fillStyle = '#090914';
-            ctx.beginPath(); ctx.arc(36, H/2, 26, 0, Math.PI * 2); ctx.fill();
-            ctx.beginPath(); ctx.arc(W - 36, H/2, 26, 0, Math.PI * 2); ctx.fill();
-
-            // Dashed tear line
-            ctx.save();
-            ctx.setLineDash([12, 10]);
-            ctx.strokeStyle = 'rgba(255,255,255,0.65)'; ctx.lineWidth = 4;
-            ctx.beginPath(); ctx.moveTo(275, 58); ctx.lineTo(275, H - 58); ctx.stroke();
-            ctx.restore();
-
-            // Left stub info
-            ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
-            ctx.font = '900 34px Segoe UI, sans-serif';
-            ctx.fillText('VIP PASS', 158, 155);
-            ctx.font = 'bold 20px Segoe UI, sans-serif';
-            ctx.fillStyle = '#ffe57f';
-            ctx.fillText('★ ADMIT ONE ★', 158, 195);
-
-            ctx.fillStyle = '#ffffff';
-            ctx.font = '900 22px Segoe UI, sans-serif';
-            ctx.fillText(label ? label.slice(0, 14) : 'SCAN TO ENTER', 158, 285);
-            ctx.font = '600 15px monospace';
-            ctx.fillStyle = 'rgba(255,255,255,0.85)';
-            ctx.fillText('NO. 002026-PRO', 158, 338);
-
-            // Right QR Box
-            drawRoundRect(ctx, 325, 76, 288, 288, 20);
-            ctx.fillStyle = '#ffffff'; ctx.fill();
-            ctx.drawImage(qrImg, 343, 94, 252, 252);
+            ctx.beginPath(); ctx.arc(36, H/2, 26, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(W - 36, H/2, 26, 0, Math.PI*2); ctx.fill();
+            ctx.save(); ctx.setLineDash([12, 10]); ctx.strokeStyle = 'rgba(255,255,255,0.65)'; ctx.lineWidth = 4;
+            ctx.beginPath(); ctx.moveTo(275, 58); ctx.lineTo(275, H - 58); ctx.stroke(); ctx.restore();
+            ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.font = '900 34px Segoe UI'; ctx.fillText('VIP PASS', 158, 155);
+            ctx.fillStyle = '#ffe57f'; ctx.font = 'bold 20px Segoe UI'; ctx.fillText('★ ADMIT ONE ★', 158, 195);
+            ctx.fillStyle = '#fff'; ctx.font = '900 22px Segoe UI'; ctx.fillText(label ? label.slice(0, 14) : 'SCAN TO ENTER', 158, 285);
+            drawRoundRect(ctx, 325, 76, 288, 288, 20); ctx.fillStyle = '#fff'; ctx.fill();
+            drawQRWithLogo(ctx, qrImg, 343, 94, 252);
         }
 
-        // 5. CYBER NEON
-        function drawCyberFrame(ctx, W, H, qrImg, label) {
-            const accent = activeQRMode === 'permanent' ? '#00ff66' : '#00f3ff';
-            ctx.fillStyle = '#070712'; ctx.fillRect(0, 0, W, H);
-
-            ctx.strokeStyle = 'rgba(0, 243, 255, 0.08)'; ctx.lineWidth = 1;
-            for (let i = 0; i < W; i += 30) { ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, H); ctx.stroke(); }
-            for (let j = 0; j < H; j += 30) { ctx.beginPath(); ctx.moveTo(0, j); ctx.lineTo(W, j); ctx.stroke(); }
-
-            ctx.save();
-            ctx.shadowColor = accent; ctx.shadowBlur = 22;
-            ctx.strokeStyle = accent; ctx.lineWidth = 5;
-            drawRoundRect(ctx, 26, 26, W - 52, H - 52, 24); ctx.stroke();
-            ctx.restore();
-
-            const qx = 110, qy = 110, qs = 380;
-            drawRoundRect(ctx, qx, qy, qs, qs, 20);
-            ctx.fillStyle = '#ffffff'; ctx.fill();
-            ctx.drawImage(qrImg, qx + 22, qy + 22, qs - 44, qs - 44);
-
-            // Corner HUD brackets
-            ctx.strokeStyle = '#ff007f'; ctx.lineWidth = 7;
-            const b = 36;
-            [[qx-14,qy-14,1,1],[qx+qs+14,qy-14,-1,1],[qx-14,qy+qs+14,1,-1],[qx+qs+14,qy+qs+14,-1,-1]].forEach(([cx,cy,dx,dy]) => {
-                ctx.beginPath(); ctx.moveTo(cx + dx*b, cy); ctx.lineTo(cx, cy); ctx.lineTo(cx, cy + dy*b); ctx.stroke();
-            });
-
-            if (label) {
-                drawRoundRect(ctx, 80, 540, 440, 78, 16);
-                ctx.fillStyle = 'rgba(255, 0, 127, 0.16)'; ctx.fill();
-                ctx.strokeStyle = '#ff007f'; ctx.lineWidth = 3; ctx.stroke();
-                ctx.fillStyle = '#ffffff'; ctx.font = '900 28px Segoe UI, sans-serif'; ctx.textAlign = 'center';
-                ctx.fillText('⚡ ' + label, W/2, 589);
-            }
-        }
-
-        // 6. GAMER RGB CARD
-        function drawGamerFrame(ctx, W, H, qrImg, label) {
-            ctx.fillStyle = '#0a0a10'; ctx.fillRect(0, 0, W, H);
-
-            // RGB Outer Border
-            const rgb = ctx.createLinearGradient(0, 0, W, H);
-            rgb.addColorStop(0, '#00f3ff'); rgb.addColorStop(0.35, '#9d00ff'); rgb.addColorStop(0.7, '#ff007f'); rgb.addColorStop(1, '#00ff66');
-            drawRoundRect(ctx, 18, 18, W - 36, H - 36, 28);
-            ctx.fillStyle = rgb; ctx.fill();
-
-            drawRoundRect(ctx, 30, 30, W - 60, H - 60, 22);
-            ctx.fillStyle = '#11111e'; ctx.fill();
-
-            // Top gamer bar
-            ctx.fillStyle = '#00f3ff';
-            ctx.font = '900 22px Segoe UI, sans-serif'; ctx.textAlign = 'center';
-            ctx.fillText('🎮 PLAYER READY // SCAN QR 🎮', W/2, 78);
-
-            // Diagonal neon accent bars
-            ctx.fillStyle = 'rgba(157, 0, 255, 0.22)';
-            ctx.beginPath(); ctx.moveTo(30, 160); ctx.lineTo(W-30, 110); ctx.lineTo(W-30, 190); ctx.lineTo(30, 240); ctx.closePath(); ctx.fill();
-
-            drawRoundRect(ctx, 110, 112, 380, 380, 20);
-            ctx.fillStyle = '#ffffff'; ctx.fill();
-            ctx.lineWidth = 5; ctx.strokeStyle = rgb; ctx.stroke();
-            ctx.drawImage(qrImg, 132, 134, 336, 336);
-
-            if (label) {
-                drawRoundRect(ctx, 85, 532, 430, 80, 16);
-                ctx.fillStyle = '#1b1b2f'; ctx.fill();
-                ctx.lineWidth = 3; ctx.strokeStyle = '#00ff66'; ctx.stroke();
-                ctx.fillStyle = '#00ff66'; ctx.font = '900 28px Segoe UI, sans-serif';
-                ctx.fillText(label.toUpperCase(), W/2, 582);
-            }
-        }
-
-        // 7. ROYAL GOLD
-        function drawRoyalFrame(ctx, W, H, qrImg, label) {
-            const bg = ctx.createLinearGradient(0, 0, W, H);
-            bg.addColorStop(0, '#0f0c14'); bg.addColorStop(1, '#1c1508');
-            ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
-
-            const gold = ctx.createLinearGradient(0, 0, W, H);
-            gold.addColorStop(0, '#bf953f'); gold.addColorStop(0.45, '#fcf6ba'); gold.addColorStop(0.75, '#b38728'); gold.addColorStop(1, '#fbf5b7');
-
-            ctx.strokeStyle = gold; ctx.lineWidth = 8;
-            drawRoundRect(ctx, 25, 25, W - 50, H - 50, 20); ctx.stroke();
-            ctx.lineWidth = 2;
-            drawRoundRect(ctx, 42, 42, W - 84, H - 84, 14); ctx.stroke();
-
-            ctx.fillStyle = gold; ctx.font = 'bold 30px Georgia, serif'; ctx.textAlign = 'center';
-            ctx.fillText('👑 VIP VAULT 👑', W/2, 95);
-
-            drawRoundRect(ctx, 115, 125, 370, 370, 18);
-            ctx.fillStyle = '#ffffff'; ctx.fill();
-            ctx.lineWidth = 5; ctx.strokeStyle = gold; ctx.stroke();
-            ctx.drawImage(qrImg, 137, 147, 326, 326);
-
-            if (label) {
-                ctx.fillStyle = '#fcf6ba'; ctx.font = 'bold 30px Georgia, serif';
-                ctx.fillText('✦ ' + label + ' ✦', W/2, 578);
-            }
-        }
-
-        // 8. SMARTPHONE MOCKUP FRAME
+        // 7. PHONE FRAME
         function drawPhoneFrame(ctx, W, H, qrImg, label) {
             const bg = ctx.createLinearGradient(0, 0, W, H);
-            bg.addColorStop(0, '#0f2027'); bg.addColorStop(0.5, '#203a43'); bg.addColorStop(1, '#2c5364');
+            bg.addColorStop(0, '#0f2027'); bg.addColorStop(1, '#2c5364');
             ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
-
-            // Outer phone metallic chassis
-            ctx.save();
-            ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 30; ctx.shadowOffsetY = 14;
-            drawRoundRect(ctx, 56, 32, W - 112, H - 64, 54);
-            ctx.fillStyle = '#181822'; ctx.fill();
-            ctx.restore();
-            ctx.lineWidth = 5; ctx.strokeStyle = '#4c5468';
-            drawRoundRect(ctx, 56, 32, W - 112, H - 64, 54); ctx.stroke();
-
-            // Inner glowing screen
-            drawRoundRect(ctx, 74, 50, W - 148, H - 100, 40);
-            const scr = ctx.createLinearGradient(74, 50, W - 74, H - 50);
-            scr.addColorStop(0, '#14142b'); scr.addColorStop(1, '#1e1038');
-            ctx.fillStyle = scr; ctx.fill();
-
-            // Dynamic island pill
-            drawRoundRect(ctx, W/2 - 58, 66, 116, 26, 13);
-            ctx.fillStyle = '#000'; ctx.fill();
-
-            // QR Card on screen
-            drawRoundRect(ctx, 102, 135, 316, 316, 24);
-            ctx.fillStyle = '#ffffff'; ctx.fill();
-            ctx.drawImage(qrImg, 118, 151, 284, 284);
-
-            // Bottom label or subtle scan icon
-            ctx.textAlign = 'center';
-            ctx.fillStyle = '#00f3ff';
-            ctx.font = 'bold 24px Segoe UI, sans-serif';
+            drawRoundRect(ctx, 56, 32, W - 112, H - 64, 54); ctx.fillStyle = '#181822'; ctx.fill();
+            ctx.lineWidth = 5; ctx.strokeStyle = '#4c5468'; ctx.stroke();
+            drawRoundRect(ctx, 74, 50, W - 148, H - 100, 40); ctx.fillStyle = '#14142b'; ctx.fill();
+            drawRoundRect(ctx, W/2 - 58, 66, 116, 26, 13); ctx.fillStyle = '#000'; ctx.fill();
+            drawRoundRect(ctx, 102, 135, 316, 316, 24); ctx.fillStyle = '#fff'; ctx.fill();
+            drawQRWithLogo(ctx, qrImg, 118, 151, 284);
+            ctx.textAlign = 'center'; ctx.fillStyle = '#00f3ff'; ctx.font = 'bold 24px Segoe UI';
             ctx.fillText(label || 'SCAN WITH CAMERA', W/2, 535);
-
-            // Home bar
-            drawRoundRect(ctx, W/2 - 65, H - 72, 130, 8, 4);
-            ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.fill();
+            drawRoundRect(ctx, W/2 - 65, H - 72, 130, 8, 4); ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.fill();
         }
 
-        // 9. AESTHETIC FLORAL PASTEL
-        function drawFloralFrame(ctx, W, H, qrImg, label) {
-            const bg = ctx.createLinearGradient(0, 0, W, H);
-            bg.addColorStop(0, '#fbc2eb'); bg.addColorStop(0.5, '#a6c1ee'); bg.addColorStop(1, '#fde2e4');
-            ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
-
-            // Soft white frosted card
-            drawRoundRect(ctx, 42, 42, W - 84, H - 84, 34);
-            ctx.fillStyle = 'rgba(255,255,255,0.72)'; ctx.fill();
-            ctx.lineWidth = 4; ctx.strokeStyle = '#ffffff'; ctx.stroke();
-
-            // Corner flowers
-            ctx.font = '46px Segoe UI'; ctx.textAlign = 'center';
-            ctx.fillText('🌸', 86, 100);
-            ctx.fillText('✨', W - 86, 100);
-            ctx.fillText('✨', 86, H - 68);
-            ctx.fillText('🌸', W - 86, H - 68);
-
-            // QR Box
-            ctx.save();
-            ctx.shadowColor = 'rgba(150, 90, 180, 0.25)'; ctx.shadowBlur = 22;
-            drawRoundRect(ctx, 115, 112, 370, 370, 26);
-            ctx.fillStyle = '#ffffff'; ctx.fill();
-            ctx.restore();
-            ctx.drawImage(qrImg, 137, 134, 326, 326);
-
-            if (label) {
-                ctx.fillStyle = '#4a2c5a';
-                ctx.font = '900 28px Georgia, serif';
-                ctx.fillText('🌸 ' + label + ' 🌸', W/2, 574);
-            }
-        }
-
-        // 10. POLAROID
+        // 8. POLAROID
         function drawPolaroidFrame(ctx, W, H, qrImg, label) {
             const bg = ctx.createLinearGradient(0, 0, W, H);
             bg.addColorStop(0, '#141e30'); bg.addColorStop(1, '#243b55');
             ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
-
-            ctx.save();
-            ctx.shadowColor = 'rgba(0,0,0,0.55)'; ctx.shadowBlur = 32; ctx.shadowOffsetY = 14;
-            drawRoundRect(ctx, 55, 45, 490, 610, 14);
-            ctx.fillStyle = '#fafafa'; ctx.fill();
-            ctx.restore();
-
+            drawRoundRect(ctx, 55, 45, 490, 610, 14); ctx.fillStyle = '#fafafa'; ctx.fill();
             ctx.fillStyle = '#111'; ctx.fillRect(85, 75, 430, 430);
-            ctx.fillStyle = '#ffffff'; ctx.fillRect(92, 82, 416, 416);
-            ctx.drawImage(qrImg, 110, 100, 380, 380);
-
-            ctx.fillStyle = '#1a1a2e';
-            ctx.font = 'italic bold 32px Georgia, serif'; ctx.textAlign = 'center';
+            ctx.fillStyle = '#fff'; ctx.fillRect(92, 82, 416, 416);
+            drawQRWithLogo(ctx, qrImg, 110, 100, 380);
+            ctx.fillStyle = '#1a1a2e'; ctx.font = 'italic bold 32px Georgia, serif'; ctx.textAlign = 'center';
             ctx.fillText(label || '📸 Scan Me', W/2, 590);
         }
 
+        // 9. VINYL RECORD (NEW!)
+        function drawVinylFrame(ctx, W, H, qrImg, label) {
+            ctx.fillStyle = '#0b0a12'; ctx.fillRect(0, 0, W, H);
+            const cx = W/2, cy = 310;
+            ctx.beginPath(); ctx.arc(cx, cy, 275, 0, Math.PI*2); ctx.fillStyle = '#141418'; ctx.fill();
+            ctx.strokeStyle = 'rgba(255,255,255,0.08)'; ctx.lineWidth = 2;
+            for (let r = 210; r <= 265; r += 11) { ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.stroke(); }
+            const lblGrad = ctx.createLinearGradient(cx-190, cy-190, cx+190, cy+190);
+            lblGrad.addColorStop(0, '#ff007f'); lblGrad.addColorStop(1, '#00f3ff');
+            ctx.beginPath(); ctx.arc(cx, cy, 198, 0, Math.PI*2); ctx.fillStyle = lblGrad; ctx.fill();
+            drawRoundRect(ctx, cx - 145, cy - 145, 290, 290, 24); ctx.fillStyle = '#fff'; ctx.fill();
+            drawQRWithLogo(ctx, qrImg, cx - 130, cy - 130, 260);
+            if (label) { ctx.fillStyle = '#00f3ff'; ctx.font = '900 26px Segoe UI'; ctx.textAlign = 'center'; ctx.fillText('💿 ' + label, W/2, H - 30); }
+        }
+
+        // 10. CINEMA FILM STRIP (NEW!)
+        function drawFilmFrame(ctx, W, H, qrImg, label) {
+            ctx.fillStyle = '#111115'; ctx.fillRect(0, 0, W, H);
+            ctx.fillStyle = '#f59e0b';
+            for (let x = 22; x < W - 20; x += 52) {
+                drawRoundRect(ctx, x, 20, 32, 42, 6); ctx.fill();
+                drawRoundRect(ctx, x, H - 62, 32, 42, 6); ctx.fill();
+            }
+            drawRoundRect(ctx, 110, 102, 380, 380, 16); ctx.fillStyle = '#fff'; ctx.fill();
+            drawQRWithLogo(ctx, qrImg, 132, 124, 336);
+            if (label) { ctx.fillStyle = '#f59e0b'; ctx.font = '900 28px Segoe UI'; ctx.textAlign = 'center'; ctx.fillText('🎞️ ' + label, W/2, H - 96); }
+        }
+
+        // 11. METALLIC CREDIT CARD (NEW!)
+        function drawCreditCardFrame(ctx, W, H, qrImg, label) {
+            ctx.fillStyle = '#07070c'; ctx.fillRect(0, 0, W, H);
+            const cGrad = ctx.createLinearGradient(30, 30, W - 30, H - 30);
+            cGrad.addColorStop(0, '#1f2937'); cGrad.addColorStop(0.5, '#111827'); cGrad.addColorStop(1, '#374151');
+            drawRoundRect(ctx, 32, 32, W - 64, H - 64, 28); ctx.fillStyle = cGrad; ctx.fill();
+            ctx.lineWidth = 4; ctx.strokeStyle = '#ffd700'; ctx.stroke();
+            // Gold EMV Chip
+            drawRoundRect(ctx, 78, 120, 84, 62, 10); ctx.fillStyle = '#ffd700'; ctx.fill();
+            ctx.strokeStyle = '#9a6b00'; ctx.lineWidth = 2; ctx.stroke();
+            ctx.fillStyle = '#ffd700'; ctx.font = 'bold 26px Segoe UI'; ctx.textAlign = 'left';
+            ctx.fillText('VAULT BLACK', 78, 86);
+            ctx.fillStyle = '#e5e7eb'; ctx.font = 'bold 22px monospace';
+            ctx.fillText('•••• •••• •••• 2026', 78, 255);
+            ctx.fillStyle = '#9ca3af'; ctx.font = 'bold 22px Segoe UI';
+            ctx.fillText((label || 'PREMIUM ACCESS').toUpperCase().slice(0, 18), 78, 365);
+            drawRoundRect(ctx, 405, 86, 268, 268, 18); ctx.fillStyle = '#fff'; ctx.fill();
+            drawQRWithLogo(ctx, qrImg, 421, 102, 236);
+        }
+
+        // 12. MUSIC PLAYER CARD (NEW!)
+        function drawMusicPlayerFrame(ctx, W, H, qrImg, label) {
+            const bg = ctx.createLinearGradient(0, 0, 0, H);
+            bg.addColorStop(0, '#1db954'); bg.addColorStop(0.5, '#121212'); bg.addColorStop(1, '#090909');
+            ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+            ctx.fillStyle = '#fff'; ctx.font = 'bold 18px Segoe UI'; ctx.textAlign = 'center';
+            ctx.fillText('NOW PLAYING • SCAN QR', W/2, 56);
+            drawRoundRect(ctx, 105, 88, 370, 370, 22); ctx.fillStyle = '#fff'; ctx.fill();
+            drawQRWithLogo(ctx, qrImg, 127, 110, 326);
+            ctx.fillStyle = '#fff'; ctx.font = '900 28px Segoe UI'; ctx.textAlign = 'left';
+            ctx.fillText(label || 'Neon Vault Mix', 76, 520);
+            ctx.fillStyle = '#1db954'; ctx.font = 'bold 18px Segoe UI'; ctx.fillText('Tap Camera to Open', 76, 550);
+            // Progress bar
+            drawRoundRect(ctx, 76, 580, W - 152, 8, 4); ctx.fillStyle = '#333'; ctx.fill();
+            drawRoundRect(ctx, 76, 580, 260, 8, 4); ctx.fillStyle = '#1db954'; ctx.fill();
+            ctx.fillStyle = '#fff'; ctx.font = '36px Segoe UI'; ctx.textAlign = 'center';
+            ctx.fillText('⏮   ⏯   ⏭', W/2, 650);
+        }
+
+        // 13. ID BADGE (NEW!)
+        function drawIdBadgeFrame(ctx, W, H, qrImg, label) {
+            ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
+            drawRoundRect(ctx, 48, 65, W - 96, H - 100, 26); ctx.fillStyle = '#f8fafc'; ctx.fill();
+            // Top blue header
+            drawRoundRect(ctx, 48, 65, W - 96, 120, 26); ctx.fillStyle = '#0284c7'; ctx.fill();
+            ctx.fillRect(48, 130, W - 96, 55);
+            // Lanyard slot
+            drawRoundRect(ctx, W/2 - 55, 88, 110, 18, 9); ctx.fillStyle = '#0d1117'; ctx.fill();
+            ctx.fillStyle = '#fff'; ctx.font = '900 26px Segoe UI'; ctx.textAlign = 'center';
+            ctx.fillText('OFFICIAL ACCESS PASS', W/2, 155);
+            drawRoundRect(ctx, 110, 215, 340, 340, 18); ctx.fillStyle = '#fff'; ctx.fill();
+            ctx.lineWidth = 3; ctx.strokeStyle = '#cbd5e1'; ctx.stroke();
+            drawQRWithLogo(ctx, qrImg, 128, 233, 304);
+            ctx.fillStyle = '#0f172a'; ctx.font = '900 26px Segoe UI';
+            ctx.fillText(label || 'VERIFIED MEMBER', W/2, 616);
+        }
+
+        // 14. STUDY NOTEBOOK (NEW!)
+        function drawNotebookFrame(ctx, W, H, qrImg, label) {
+            ctx.fillStyle = '#fefce8'; ctx.fillRect(0, 0, W, H);
+            // Blue ruled lines
+            ctx.strokeStyle = 'rgba(59, 130, 246, 0.25)'; ctx.lineWidth = 2;
+            for (let y = 60; y < H; y += 36) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+            // Red margin line
+            ctx.strokeStyle = 'rgba(239, 68, 68, 0.55)'; ctx.lineWidth = 3;
+            ctx.beginPath(); ctx.moveTo(78, 0); ctx.lineTo(78, H); ctx.stroke();
+            // Spiral rings
+            for (let y = 45; y < H - 30; y += 52) {
+                ctx.beginPath(); ctx.arc(36, y, 12, 0, Math.PI*2); ctx.fillStyle = '#334155'; ctx.fill();
+            }
+            drawRoundRect(ctx, 125, 108, 370, 370, 18); ctx.fillStyle = '#fff'; ctx.fill();
+            ctx.lineWidth = 4; ctx.strokeStyle = '#1e293b'; ctx.stroke();
+            drawQRWithLogo(ctx, qrImg, 147, 130, 326);
+            if (label) { ctx.fillStyle = '#1e293b'; ctx.font = 'italic 900 30px Georgia, serif'; ctx.textAlign = 'center'; ctx.fillText('📓 ' + label, W/2 + 20, 565); }
+        }
+
+        // 15. VINTAGE POSTAGE STAMP (NEW!)
+        function drawStampFrame(ctx, W, H, qrImg, label) {
+            ctx.fillStyle = '#1c1917'; ctx.fillRect(0, 0, W, H);
+            ctx.fillStyle = '#faf3e0'; ctx.fillRect(34, 34, W - 68, H - 68);
+            // Perforated scalloped edges
+            ctx.fillStyle = '#1c1917';
+            for (let x = 34; x <= W - 34; x += 32) {
+                ctx.beginPath(); ctx.arc(x, 34, 10, 0, Math.PI*2); ctx.fill();
+                ctx.beginPath(); ctx.arc(x, H - 34, 10, 0, Math.PI*2); ctx.fill();
+            }
+            for (let y = 34; y <= H - 34; y += 32) {
+                ctx.beginPath(); ctx.arc(34, y, 10, 0, Math.PI*2); ctx.fill();
+                ctx.beginPath(); ctx.arc(W - 34, y, 10, 0, Math.PI*2); ctx.fill();
+            }
+            ctx.strokeStyle = '#b91c1c'; ctx.lineWidth = 4; ctx.strokeRect(62, 62, W - 124, H - 124);
+            ctx.fillStyle = '#b91c1c'; ctx.font = 'bold 20px Georgia, serif'; ctx.textAlign = 'center';
+            ctx.fillText('POSTAGE PAID • AIR MAIL', W/2, 98);
+            drawRoundRect(ctx, 120, 118, 360, 360, 10); ctx.fillStyle = '#fff'; ctx.fill();
+            drawQRWithLogo(ctx, qrImg, 138, 136, 324);
+            if (label) { ctx.fillStyle = '#292524'; ctx.font = 'bold 28px Georgia, serif'; ctx.fillText(label, W/2, H - 92); }
+        }
+
+        // 16. PIZZA BOX (NEW!)
+        function drawPizzaBoxFrame(ctx, W, H, qrImg, label) {
+            // Checkered red/white pizzeria pattern
+            const sq = 40;
+            for (let y = 0; y < H; y += sq) {
+                for (let x = 0; x < W; x += sq) {
+                    ctx.fillStyle = ((x/sq + y/sq) % 2 === 0) ? '#d90429' : '#fff8f0';
+                    ctx.fillRect(x, y, sq, sq);
+                }
+            }
+            drawRoundRect(ctx, 56, 56, W - 112, H - 112, 24);
+            ctx.fillStyle = '#fff3e0'; ctx.fill();
+            ctx.lineWidth = 6; ctx.strokeStyle = '#d90429'; ctx.stroke();
+            ctx.fillStyle = '#d90429'; ctx.font = '900 28px Georgia, serif'; ctx.textAlign = 'center';
+            ctx.fillText('🍕 FRESH & HOT SCAN! 🍕', W/2, 106);
+            drawRoundRect(ctx, 120, 125, 360, 360, 18); ctx.fillStyle = '#fff'; ctx.fill();
+            drawQRWithLogo(ctx, qrImg, 138, 143, 324);
+            if (label) { ctx.fillStyle = '#9b2226'; ctx.font = '900 28px Segoe UI'; ctx.fillText(label, W/2, H - 95); }
+        }
+
         function downloadStyledQR() {
-            const canvas = document.getElementById('styled-qr-canvas');
             const a = document.createElement('a');
-            a.href = canvas.toDataURL('image/png');
+            a.href = document.getElementById('styled-qr-canvas').toDataURL('image/png');
             a.download = `Vault_${activeQRFrame}_QR.png`;
             a.click();
         }
 
         async function shareStyledQR() {
-            const canvas = document.getElementById('styled-qr-canvas');
-            canvas.toBlob(async (blob) => {
+            document.getElementById('styled-qr-canvas').toBlob(async blob => {
                 try {
                     const file = new File([blob], `Vault_${activeQRFrame}_QR.png`, { type: 'image/png' });
-                    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-                        await navigator.share({ title: 'Styled QR', files: [file] });
-                    } else if (navigator.share) {
-                        await navigator.share({ title: 'Styled QR', url: activeQRUrl });
-                    } else {
-                        copyCurrentVaultLink();
-                    }
+                    if (navigator.canShare && navigator.canShare({ files: [file] })) await navigator.share({ title: 'Styled QR', files: [file] });
+                    else if (navigator.share) await navigator.share({ title: 'Styled QR', url: activeQRUrl });
+                    else copyCurrentVaultLink();
                 } catch (err) {}
             }, 'image/png');
         }
 
         function copyCurrentVaultLink() {
-            if (!activeQRUrl) return;
-            navigator.clipboard.writeText(activeQRUrl).then(() => alert("Link Copied! 📋"));
+            if (activeQRUrl) navigator.clipboard.writeText(activeQRUrl).then(() => alert("Link Copied! 📋"));
         }
 
-        // ============== PERMANENT VAULTS LIST ==============
         function loadPermanentVaults() {
-            fetch('/api/list_permanent')
-            .then(r => r.json())
-            .then(data => {
+            fetch('/api/list_permanent').then(r => r.json()).then(data => {
                 const container = document.getElementById('permanent-vault-list');
-                if (!data.vaults || data.vaults.length === 0) {
-                    container.innerHTML = '<p style="color:#666; font-style:italic; font-size:0.84rem;">No permanent QRs yet.</p>';
+                if (!data.vaults || !data.vaults.length) {
+                    container.innerHTML = '<p style="color:#666; font-style:italic; font-size:0.82rem;">No permanent QRs yet.</p>';
                     return;
                 }
                 container.innerHTML = '';
                 data.vaults.forEach(v => {
-                    const badge = v.file_count ? `📁 ${v.file_count} File(s)` : `🔗 ${v.link_count} Link(s)`;
+                    let tags = v.file_count ? `📁 ${v.file_count}` : `🔗 ${v.link_count}`;
+                    if (v.locked) tags += ' • 🔒';
+                    if (v.unwrap) tags += ' • 🎁';
+                    if (v.direct) tags += ' • ⚡';
                     container.innerHTML += `
                     <div class="file-list-item" style="border-left-color:var(--green);">
                         <div style="overflow:hidden;">
-                            <div style="font-weight:bold; font-size:0.86rem; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(v.title)}</div>
-                            <div style="font-size:0.74rem; color:#888; margin-top:2px;">${badge}</div>
+                            <div style="font-weight:bold; font-size:0.84rem; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(v.title)}</div>
+                            <div style="font-size:0.72rem; color:#888; margin-top:2px;">${tags}</div>
                         </div>
                         <div style="display:flex; gap:5px; flex-shrink:0;">
                             <button class="btn-action btn-view" onclick="openSavedPermQR('${v.id}')">QR</button>
@@ -1689,76 +2084,51 @@ HTML_TEMPLATE = r"""
             });
         }
 
-        function openSavedPermQR(vaultId) {
-            fetch(`/api/permanent_qr/${vaultId}`)
-            .then(r => r.json())
-            .then(data => {
-                if (data.status === 'success') {
-                    showQRInStudio(data);
-                }
-            });
+        function openSavedPermQR(id) {
+            fetch(`/api/permanent_qr/${id}`).then(r => r.json()).then(d => { if (d.status === 'success') showQRInStudio(d); });
         }
 
-        function deletePermVault(vaultId) {
+        function deletePermVault(id) {
             if (!confirm("Delete this permanent QR vault?")) return;
-            fetch(`/api/delete_permanent/${vaultId}`, { method: 'DELETE' })
-            .then(r => r.json())
-            .then(() => loadPermanentVaults());
+            fetch(`/api/delete_permanent/${id}`, { method: 'DELETE' }).then(() => loadPermanentVaults());
         }
 
-        // ============== RECEIVE QR HELPERS (UNCHANGED) ==============
+        // RECEIVE HELPERS (UNCHANGED)
         function downloadQR(imgId, typeName) {
-            let imgUrl = document.getElementById(imgId).src;
-            let a = document.createElement('a');
-            a.href = imgUrl;
-            a.download = `Vault_${typeName}_QR.png`;
-            a.click();
+            const a = document.createElement('a'); a.href = document.getElementById(imgId).src;
+            a.download = `Vault_${typeName}_QR.png`; a.click();
         }
-
         async function shareQR(imgId) {
-            let imgUrl = document.getElementById(imgId).src;
             try {
-                let res = await fetch(imgUrl);
-                let blob = await res.blob();
-                let file = new File([blob], "Vault_QR.png", { type: "image/png" });
-                if (navigator.share) {
-                    await navigator.share({ title: 'Vault QR Code', files: [file] });
-                } else {
-                    alert("Sharing is not supported on this browser.");
-                }
-            } catch (err) { alert("Error sharing the QR code."); }
+                const res = await fetch(document.getElementById(imgId).src);
+                const file = new File([await res.blob()], "Vault_QR.png", { type: "image/png" });
+                if (navigator.share) await navigator.share({ title: 'Vault QR', files: [file] });
+                else alert("Sharing not supported on this browser.");
+            } catch (err) {}
         }
-
         window.fetchReceivedFiles = function() {
-            fetch('/api/list_received')
-            .then(r => r.json()).then(data => {
-                let list = document.getElementById('file-list');
-                if (data.files.length === 0) {
-                    list.innerHTML = '<p style="color:#555; text-align:center;">Listening for files...</p>';
-                    return;
-                }
+            fetch('/api/list_received').then(r => r.json()).then(data => {
+                const list = document.getElementById('file-list');
+                if (!data.files.length) { list.innerHTML = '<p style="color:#555; text-align:center;">Listening for files...</p>'; return; }
                 list.innerHTML = '';
                 data.files.forEach(f => {
-                    let safeF = encodeURIComponent(f);
-                    let url = `/get_file/${safeF}`;
+                    const url = `/get_file/${encodeURIComponent(f)}`;
                     list.innerHTML += `
                     <div class="file-list-item" style="border-left-color:var(--cyan);">
-                        <div style="font-weight:bold; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:55%;" title="${escapeHtml(f)}">${escapeHtml(f)}</div>
+                        <div style="font-weight:bold; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:55%;" title="${escapeHtml(f)}">${escapeHtml(f)}</div>
                         <div style="display:flex; gap:5px;">
                             <button class="btn-action btn-view" onclick="window.open('${url}', '_blank')">VIEW</button>
-                            <a href="${url}" download class="btn-action btn-down" style="background:var(--cyan); box-shadow: 0 0 10px var(--cyan);">SAVE</a>
+                            <a href="${url}" download class="btn-action btn-down" style="background:var(--cyan);">SAVE</a>
                         </div>
                     </div>`;
                 });
             });
-        }
-
-        socket.on('refresh_uploads', () => { fetchReceivedFiles(); });
-
-        socket.on('update_radar', (data) => {
-            let list = document.getElementById('device-list');
+        };
+        socket.on('refresh_uploads', () => fetchReceivedFiles());
+        socket.on('update_radar', data => {
+            const list = document.getElementById('device-list');
             list.innerHTML = data.devices.length ? '' : '<li>Scanning network...</li>';
-            data.devices.forEach(d => list.innerHTML += `<li style="margin-bottom:8px; font-weight:bold; text-shadow: 0 0 10px var(--purple);">🟢 ${escapeHtml(d)}</li>`);
+            data.devices.forEach(d => list.innerHTML += `<li style="margin-bottom:8px; font-weight:bold; text-shadow:0 0 10px var(--purple);">🟢 ${escapeHtml(d)}</li>`);
         });
     </script>
 
@@ -1768,13 +2138,13 @@ HTML_TEMPLATE = r"""
         .phone-container { width: 100%; max-width: 420px; margin: 20px auto; position: relative; z-index:2; }
         .pin-input { font-size: 2rem; width: 180px; text-align: center; background: #111; color: var(--cyan); border: 2px solid var(--cyan); border-radius: 8px; padding: 10px; margin: 20px 0; outline: none; }
         .swipe-container { width: 100%; background: #222; border-radius: 50px; height: 60px; position: relative; margin-top: 20px; border: 2px solid var(--cyan); display: none; }
-        .swipe-slider { width: 60px; height: 60px; background: linear-gradient(45deg, var(--cyan), var(--purple)); border-radius: 50px; position: absolute; left: 0; top: 0; display: flex; align-items: center; justify-content: center; cursor: pointer; z-index: 2; font-size: 1.5rem; transition: left 0.1s; box-shadow: 0 0 15px var(--cyan); }
+        .swipe-slider { width: 60px; height: 60px; background: linear-gradient(45deg, var(--cyan), var(--purple)); border-radius: 50px; position: absolute; left: 0; top: 0; display: flex; align-items: center; justify-content: center; cursor: pointer; z-index: 2; font-size: 1.5rem; }
         .swipe-text { position: absolute; width: 100%; line-height: 60px; color: #fff; font-weight: bold; z-index: 1; pointer-events: none; text-align: center; }
     </style>
     <div style="text-align:center; width:100%;">
         <div id="step-1" class="phone-container box box-cyan">
             <h1 style="color:var(--cyan);">CYBER VAULT</h1>
-            <p style="color:#aaa; font-size: 0.9rem; margin-top:10px;">Enter the PIN shown on the Laptop</p>
+            <p style="color:#aaa; font-size:0.9rem; margin-top:10px;">Enter the PIN shown on the Laptop</p>
             <input type="number" id="pin-input" class="pin-input" placeholder="****">
             <button class="btn" onclick="verifyPin()">UNLOCK SYSTEM</button>
         </div>
@@ -1784,7 +2154,6 @@ HTML_TEMPLATE = r"""
             <div class="phone-container box box-pink">
                 <h2 style="color:var(--pink)">📤 SEND TO LAPTOP</h2>
                 <input type="file" id="file-input" multiple style="display:none;" onchange="filesSelected()">
-
                 <div id="upload-ui">
                     <div style="background:rgba(0,0,0,0.5); padding:30px; border-radius:12px; border:2px dashed var(--pink); cursor:pointer;" onclick="document.getElementById('file-input').click()">
                         <h1 style="font-size:3rem; margin:0;">📁</h1>
@@ -1796,7 +2165,6 @@ HTML_TEMPLATE = r"""
                         <div class="swipe-slider" id="slider">🚀</div>
                     </div>
                 </div>
-
                 <div id="progress-container" class="progress-circle" style="display:none;">
                     <div class="progress-circle-inner" id="progress-text">0%</div>
                 </div>
@@ -1807,9 +2175,7 @@ HTML_TEMPLATE = r"""
             <div class="phone-container box box-orange">
                 <h2 style="color:var(--orange)">📥 RECEIVED DROP</h2>
                 <button class="btn" style="background:var(--cyan); color:#000; margin-bottom:15px; width:auto; padding:6px 15px;" onclick="fetchSharedFiles()">🔄 REFRESH</button>
-                <div id="download-list" style="text-align:left;">
-                    <p style="color:#555; text-align:center;">Empty...</p>
-                </div>
+                <div id="download-list" style="text-align:left;"><p style="color:#555; text-align:center;">Empty...</p></div>
             </div>
             {% endif %}
         </div>
@@ -1818,153 +2184,112 @@ HTML_TEMPLATE = r"""
     <script>
         const socket = io();
         const actionType = "{{ phone_action }}";
-
-        function escapeHtml(str) {
-            return String(str).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-        }
-
+        function escapeHtml(str) { return String(str).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
         function verifyPin() {
-            let pin = document.getElementById('pin-input').value;
-            fetch('/api/verify_pin', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({pin: pin, action: actionType})
-            }).then(r => r.json()).then(data => {
-                if (data.status === 'success') {
+            fetch('/api/verify_pin', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({pin: document.getElementById('pin-input').value, action: actionType}) })
+            .then(r => r.json()).then(d => {
+                if (d.status === 'success') {
                     document.getElementById('step-1').style.display = 'none';
                     document.getElementById('step-2').style.display = 'block';
                     if (actionType === 'share') fetchSharedFiles();
-                } else {
-                    alert("INCORRECT PIN OR EXPIRED. PLEASE CHECK THE LAPTOP SCREEN.");
-                }
+                } else alert("INCORRECT PIN OR EXPIRED.");
             });
         }
-
         if (actionType === 'receive') {
-            let slider = document.getElementById('slider');
-            let swipeBox = document.getElementById('swipe-box');
-            let isDragging = false, startX = 0;
-
+            let slider = document.getElementById('slider'), swipeBox = document.getElementById('swipe-box'), isDragging = false, startX = 0;
             window.filesSelected = function() {
                 let files = document.getElementById('file-input').files;
-                if (files.length > 0) {
-                    document.getElementById('selection-text').innerText = `${files.length} File(s) Selected`;
-                    swipeBox.style.display = 'block';
-                    slider.style.left = '0px';
-                    document.getElementById('swipe-text').innerText = "SWIPE TO SEND >>>";
-                }
-            }
-
-            slider.addEventListener('touchstart', (e) => { isDragging = true; startX = e.touches[0].clientX; });
-            slider.addEventListener('touchmove', (e) => {
+                if (files.length) { document.getElementById('selection-text').innerText = `${files.length} File(s) Selected`; swipeBox.style.display = 'block'; slider.style.left = '0px'; }
+            };
+            slider.addEventListener('touchstart', e => { isDragging = true; startX = e.touches[0].clientX; });
+            slider.addEventListener('touchmove', e => {
                 if (!isDragging) return;
-                let move = e.touches[0].clientX - startX;
-                let maxMove = swipeBox.clientWidth - slider.clientWidth;
+                let move = e.touches[0].clientX - startX, maxMove = swipeBox.clientWidth - slider.clientWidth;
                 if (move > 0 && move <= maxMove) slider.style.left = move + 'px';
                 if (move >= maxMove - 10) { isDragging = false; triggerUpload(); }
             });
             slider.addEventListener('touchend', () => { if (isDragging) { slider.style.left = '0px'; isDragging = false; } });
-
             function triggerUpload() {
                 document.getElementById('upload-ui').style.display = 'none';
                 document.getElementById('progress-container').style.display = 'flex';
-                uploadFiles();
-            }
-
-            function uploadFiles() {
-                let formData = new FormData();
-                let files = document.getElementById('file-input').files;
-                for (let i = 0; i < files.length; i++) formData.append('files', files[i]);
-
-                let xhr = new XMLHttpRequest();
-                xhr.open('POST', '/api/upload', true);
-
-                xhr.upload.onprogress = function(e) {
+                let fd = new FormData(), files = document.getElementById('file-input').files;
+                for (let f of files) fd.append('files', f);
+                let xhr = new XMLHttpRequest(); xhr.open('POST', '/api/upload', true);
+                xhr.upload.onprogress = e => {
                     if (e.lengthComputable) {
-                        let percent = Math.round((e.loaded / e.total) * 100);
-                        document.getElementById('progress-text').innerText = percent + "%";
-                        document.getElementById('progress-container').style.background = `conic-gradient(var(--cyan) ${percent}%, #222 ${percent}%)`;
+                        let p = Math.round((e.loaded / e.total) * 100);
+                        document.getElementById('progress-text').innerText = p + "%";
+                        document.getElementById('progress-container').style.background = `conic-gradient(var(--cyan) ${p}%, #222 ${p}%)`;
                     }
                 };
-
                 xhr.onload = () => {
-                    try {
-                        if (xhr.status !== 200) throw new Error("Upload Failed");
-                        alert("Files Sent to Laptop Successfully! 🚀");
-                        document.getElementById('progress-container').style.display = 'none';
-                        document.getElementById('progress-text').innerText = "0%";
-                        document.getElementById('progress-container').style.background = `conic-gradient(var(--cyan) 0%, #222 0%)`;
-                        document.getElementById('upload-ui').style.display = 'block';
-                        document.getElementById('file-input').value = "";
-                        document.getElementById('selection-text').innerText = "";
-                        swipeBox.style.display = 'none';
-                        socket.emit('notify_upload');
-                    } catch (e) {
-                        alert("Error uploading files!\nReason: " + e.message);
-                        document.getElementById('progress-container').style.display = 'none';
-                        document.getElementById('upload-ui').style.display = 'block';
-                    }
-                };
-
-                xhr.onerror = () => {
-                    alert("Network Error!");
+                    alert(xhr.status === 200 ? "Files Sent Successfully! 🚀" : "Upload Failed");
                     document.getElementById('progress-container').style.display = 'none';
                     document.getElementById('upload-ui').style.display = 'block';
+                    document.getElementById('file-input').value = ""; swipeBox.style.display = 'none';
+                    socket.emit('notify_upload');
                 };
-                xhr.send(formData);
+                xhr.send(fd);
             }
         }
-
         window.fetchSharedFiles = function() {
-            fetch('/api/list_shared')
-            .then(r => r.json()).then(data => {
+            fetch('/api/list_shared').then(r => r.json()).then(data => {
                 let list = document.getElementById('download-list');
-                const hasContent = (data.files && data.files.length) || (data.links && data.links.length);
-                if (!hasContent) {
-                    list.innerHTML = '<p style="color:#555; text-align:center;">Empty or expired...</p>';
-                    return;
-                }
+                if (!data.files?.length && !data.links?.length) { list.innerHTML = '<p style="color:#555; text-align:center;">Empty or expired...</p>'; return; }
                 list.innerHTML = '';
-
                 (data.links || []).forEach(link => {
-                    list.innerHTML += `
-                    <div class="file-list-item" style="border-left-color:var(--cyan);">
-                        <div style="font-weight:bold; color:var(--cyan); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:62%;">${escapeHtml(link)}</div>
-                        <a href="${escapeHtml(link)}" target="_blank" rel="noopener" class="btn-action btn-view">OPEN 🔗</a>
-                    </div>`;
+                    list.innerHTML += `<div class="file-list-item" style="border-left-color:var(--cyan);"><div style="font-weight:bold; color:var(--cyan); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:62%;">${escapeHtml(link)}</div><a href="${escapeHtml(link)}" target="_blank" class="btn-action btn-view">OPEN 🔗</a></div>`;
                 });
-
                 (data.files || []).forEach(f => {
-                    let safeF = encodeURIComponent(f);
-                    let url = `/get_file/${safeF}`;
-                    list.innerHTML += `
-                    <div class="file-list-item" style="border-left-color:var(--orange);">
-                        <div style="font-weight:bold; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:52%;" title="${escapeHtml(f)}">${escapeHtml(f)}</div>
-                        <div style="display:flex; gap:5px;">
-                            <button class="btn-action btn-view" onclick="window.open('${url}', '_blank')">VIEW</button>
-                            <a href="${url}" download class="btn-action btn-down" style="background:var(--orange); box-shadow: 0 0 10px var(--orange);">SAVE</a>
-                        </div>
-                    </div>`;
+                    let url = `/get_file/${encodeURIComponent(f)}`;
+                    list.innerHTML += `<div class="file-list-item" style="border-left-color:var(--orange);"><div style="font-weight:bold; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:52%;">${escapeHtml(f)}</div><div style="display:flex; gap:5px;"><button class="btn-action btn-view" onclick="window.open('${url}','_blank')">VIEW</button><a href="${url}" download class="btn-action btn-down" style="background:var(--orange);">SAVE</a></div></div>`;
                 });
             });
-        }
-
+        };
         socket.on('refresh_downloads', () => { if (actionType === 'share') fetchSharedFiles(); });
     </script>
 
+    {% elif mode == 'vault_locked' %}
+    <!-- ================= OPTIONAL PASSWORD LOCK SCREEN ================= -->
+    <div class="box box-pink" style="max-width:400px; width:100%; text-align:center;">
+        <div style="font-size:3.5rem; margin-bottom:8px;">🔒</div>
+        <h2 style="color:var(--pink);">PROTECTED VAULT</h2>
+        <p style="color:#aaa; font-size:0.86rem; margin-bottom:16px;">Enter the password to unlock this QR content.</p>
+        {% if error_msg %}
+        <p style="color:#ff4d6d; font-weight:bold; font-size:0.86rem; margin-bottom:10px;">{{ error_msg }}</p>
+        {% endif %}
+        <form method="POST">
+            <input type="password" name="password" class="neon-input" style="text-align:center; font-size:1.1rem; margin-bottom:14px;" placeholder="Enter Password" required autofocus>
+            <button type="submit" class="btn">🔓 UNLOCK VAULT</button>
+        </form>
+    </div>
+
     {% elif mode == 'permanent_view' %}
-    <!-- ================= PERMANENT FIXED QR CONTENT VIEW ================= -->
+    <!-- ================= PERMANENT VAULT VIEW (+ GIFT UNWRAP ANIMATION) ================= -->
+    <canvas id="confetti-canvas"></canvas>
     <div style="width:100%; max-width:500px; margin:20px auto;">
-        <div class="box box-green">
+
+        {% if vault.unwrap_anim %}
+        <div id="gift-unwrap-stage" class="gift-stage" onclick="unwrapGift()">
+            <div class="gift-box-icon">🎁</div>
+            <h1 style="color:var(--gold); font-size:1.6rem; margin-top:12px;">You Got a Special Drop!</h1>
+            {% if vault.caption %}
+            <p style="color:#fff; font-weight:bold; font-size:1.05rem; margin-top:8px;">{{ vault.caption }}</p>
+            {% endif %}
+            <p style="color:#ddd; font-size:0.88rem; margin-top:12px;">👇 Tap anywhere to unwrap 👇</p>
+        </div>
+        {% endif %}
+
+        <div id="vault-actual-content" class="box box-green" style="{{ 'display:none;' if vault.unwrap_anim else '' }}">
             <div style="text-align:center; margin-bottom:16px;">
                 <span class="badge badge-perm">♾️ PERMANENT VAULT</span>
                 {% if vault.caption %}
-                <h1 style="color:#fff; font-size:1.5rem; margin-top:8px; text-shadow:0 0 14px var(--green);">{{ vault.caption }}</h1>
+                <h1 style="color:#fff; font-size:1.45rem; margin-top:8px; text-shadow:0 0 14px var(--green);">{{ vault.caption }}</h1>
                 {% endif %}
             </div>
 
             {% if vault.links %}
-            <h2 style="color:var(--cyan); font-size:0.9rem; margin-bottom:10px;">🔗 SHARED LINKS</h2>
+            <h2 style="color:var(--cyan); font-size:0.88rem; margin-bottom:10px;">🔗 SHARED LINKS</h2>
             {% for link in vault.links %}
             <div class="file-list-item" style="border-left-color:var(--cyan);">
                 <div style="font-weight:bold; color:var(--cyan); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:58%;" title="{{ link }}">{{ link }}</div>
@@ -1977,13 +2302,13 @@ HTML_TEMPLATE = r"""
             {% endif %}
 
             {% if vault.files %}
-            <h2 style="color:var(--green); font-size:0.9rem; margin:12px 0 10px;">📁 ATTACHED FILES</h2>
+            <h2 style="color:var(--green); font-size:0.88rem; margin:12px 0 10px;">📁 ATTACHED FILES</h2>
             {% for f in vault.files %}
             <div class="file-list-item" style="border-left-color:var(--green);">
                 <div style="font-weight:bold; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:52%;" title="{{ f }}">{{ f }}</div>
                 <div style="display:flex; gap:6px;">
                     <a href="/get_perm_file/{{ vault.id }}/{{ f | urlencode }}" target="_blank" class="btn-action btn-view">VIEW</a>
-                    <a href="/get_perm_file/{{ vault.id }}/{{ f | urlencode }}" download class="btn-action btn-down">SAVE</a>
+                    <a href="/get_perm_file/{{ vault.id }}/{{ f | urlencode }}?dl=1" class="btn-action btn-down">SAVE</a>
                 </div>
             </div>
             {% endfor %}
@@ -1992,8 +2317,47 @@ HTML_TEMPLATE = r"""
     </div>
 
     <script>
-        function copyText(txt) {
-            navigator.clipboard.writeText(txt).then(() => alert("Copied! 📋"));
+        const redirectAfterUnwrap = "{{ redirect_after_unwrap }}";
+        function copyText(txt) { navigator.clipboard.writeText(txt).then(() => alert("Copied! 📋")); }
+
+        function launchConfetti() {
+            const c = document.getElementById('confetti-canvas');
+            const ctx = c.getContext('2d');
+            c.width = window.innerWidth; c.height = window.innerHeight;
+            const colors = ['#00f3ff', '#ff007f', '#ffd700', '#00ff66', '#9d00ff', '#ff6600'];
+            const pieces = Array.from({length: 120}, () => ({
+                x: c.width / 2, y: c.height / 2,
+                vx: (Math.random() - 0.5) * 16, vy: (Math.random() - 0.7) * 18,
+                s: Math.random() * 8 + 4, col: colors[Math.floor(Math.random() * colors.length)],
+                rot: Math.random() * 360, vr: (Math.random() - 0.5) * 12
+            }));
+            let frames = 0;
+            function step() {
+                ctx.clearRect(0, 0, c.width, c.height);
+                pieces.forEach(p => {
+                    p.x += p.vx; p.y += p.vy; p.vy += 0.45; p.rot += p.vr;
+                    ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot * Math.PI / 180);
+                    ctx.fillStyle = p.col; ctx.fillRect(-p.s/2, -p.s/2, p.s, p.s * 0.6);
+                    ctx.restore();
+                });
+                if (++frames < 110) requestAnimationFrame(step);
+                else ctx.clearRect(0, 0, c.width, c.height);
+            }
+            step();
+        }
+
+        function unwrapGift() {
+            const stage = document.getElementById('gift-unwrap-stage');
+            stage.classList.add('opening');
+            launchConfetti();
+            setTimeout(() => {
+                stage.style.display = 'none';
+                if (redirectAfterUnwrap) {
+                    window.location.href = redirectAfterUnwrap;
+                } else {
+                    document.getElementById('vault-actual-content').style.display = 'block';
+                }
+            }, 420);
         }
     </script>
 
