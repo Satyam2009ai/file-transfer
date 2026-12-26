@@ -22,7 +22,7 @@ import qrcode
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'neon-ultimate-vault-pro-v8-private')
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'neon-ultimate-vault-pro-v9-neuron')
 app.config['MAX_CONTENT_LENGTH'] = 1000 * 1024 * 1024  # 1GB Max
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
 
@@ -75,6 +75,12 @@ def sb_headers(extra=None):
     if extra:
         h.update(extra)
     return h
+
+def get_base_url():
+    """Ensures proper https:// URL behind Render / reverse proxies."""
+    proto = request.headers.get('X-Forwarded-Proto', request.scheme).split(',')[0].strip()
+    host = request.headers.get('X-Forwarded-Host', request.host).split(',')[0].strip()
+    return f"{proto}://{host}".rstrip('/')
 
 # ================= STORAGE ABSTRACTION (WRITE + DIRECT ID READ ONLY — NO LISTING) =================
 def db_save_vault(vault):
@@ -266,20 +272,20 @@ def add_header(response):
     response.headers['Access-Control-Allow-Origin'] = '*'
     return response
 
-def generate_qr_base64(url, action='share', high_contrast=False):
+def generate_qr_base64(url, action='share'):
+    """High-contrast dark-on-white QR with full quiet zone for instant camera scan."""
+    # Receive doesn't use a center logo -> ERROR_CORRECT_M gives larger, super-easy-to-scan blocks
+    # Send uses optional center logo -> ERROR_CORRECT_H gives 30% error recovery
+    ec = qrcode.constants.ERROR_CORRECT_M if action == 'receive' else qrcode.constants.ERROR_CORRECT_H
     qr = qrcode.QRCode(
         version=None,
-        error_correction=qrcode.constants.ERROR_CORRECT_H,  # 30% recovery for Center Logo
+        error_correction=ec,
         box_size=12,
-        border=2
+        border=4
     )
     qr.add_data(url)
     qr.make(fit=True)
-    if high_contrast:
-        img = qr.make_image(fill_color="#0b0b18", back_color="#ffffff")
-    else:
-        fill_color = "#00f3ff" if action == 'receive' else "#ff6600"
-        img = qr.make_image(fill_color=fill_color, back_color="#0a0a12")
+    img = qr.make_image(fill_color="#0b0b18", back_color="#ffffff")
     buf = io.BytesIO()
     img.save(buf, format='PNG')
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
@@ -329,7 +335,7 @@ def permanent_vault_view(vault_id):
     if not vault:
         return render_template_string(HTML_TEMPLATE, mode='vault_not_found'), 404
 
-    # 1. Password Check (if password lock enabled)
+    # 1. Password Check
     if vault.get('password_hash'):
         unlocked_key = f"unlocked_{vault_id}"
         error_msg = ''
@@ -348,7 +354,7 @@ def permanent_vault_view(vault_id):
                 error_msg=error_msg
             )
 
-    # 2. Smart Direct-Redirect Mode (Single Link without Unwrap Animation)
+    # 2. Smart Direct-Redirect Mode
     links = vault.get('links') or []
     files = vault.get('files') or []
     if vault.get('direct_redirect') and len(links) == 1 and not files and not vault.get('unwrap_anim'):
@@ -399,8 +405,8 @@ def get_qr(action):
             TEMP_SHARE_TIMESTAMP = 0
 
     current_pin = RECEIVE_PIN if action == 'receive' else SEND_PIN
-    host_url = request.host_url.rstrip('/')
-    url = f"{host_url}/auth?token={SESSION_TOKEN}&action={action}"
+    base_url = get_base_url()
+    url = f"{base_url}/auth?token={SESSION_TOKEN}&action={action}"
 
     return jsonify({'url': url, 'qr': generate_qr_base64(url, action), 'pin': current_pin})
 
@@ -431,7 +437,7 @@ def get_perm_file(vault_id, filename):
 
 @app.route('/api/upload', methods=['POST'])
 def handle_upload():
-    # PHONE -> LAPTOP (Receive - Unchanged)
+    # PHONE -> LAPTOP (Receive)
     try:
         files = request.files.getlist('files')
         if not files or files[0].filename == '':
@@ -463,7 +469,7 @@ def handle_upload():
 
 @app.route('/api/share_to_phone', methods=['POST'])
 def share_to_phone():
-    # LAPTOP -> PHONE (Zero-History Privacy: No listing ever exposed)
+    # LAPTOP -> PHONE (Zero-History Privacy)
     try:
         global SEND_PIN, TEMP_SHARE_LINKS, TEMP_SHARE_TIMESTAMP
 
@@ -482,11 +488,11 @@ def share_to_phone():
         if content_type == 'link' and not links:
             return jsonify({'status': 'error', 'msg': 'Please paste at least one valid link!'}), 400
 
-        host_url = request.host_url.rstrip('/')
+        base_url = get_base_url()
 
         # -------- PERMANENT QR MODE (PRIVATE UNGUESSABLE ID, ZERO HISTORY) --------
         if share_mode == 'permanent':
-            vault_id = secrets.token_urlsafe(12)  # 16-char cryptographic unguessable ID
+            vault_id = secrets.token_urlsafe(12)
             saved_files = []
             used_names = set()
 
@@ -514,8 +520,8 @@ def share_to_phone():
             }
             db_save_vault(vault_doc)
 
-            url = f"{host_url}/v/{vault_id}"
-            qr_b64 = generate_qr_base64(url, 'permanent', high_contrast=True)
+            url = f"{base_url}/v/{vault_id}"
+            qr_b64 = generate_qr_base64(url, 'permanent')
 
             return jsonify({
                 'status': 'success',
@@ -553,8 +559,8 @@ def share_to_phone():
         TEMP_SHARE_TIMESTAMP = now if links else 0
 
         SEND_PIN = str(random.randint(1000, 9999))
-        url = f"{host_url}/auth?token={SESSION_TOKEN}&action=share"
-        qr_b64 = generate_qr_base64(url, 'share', high_contrast=True)
+        url = f"{base_url}/auth?token={SESSION_TOKEN}&action=share"
+        qr_b64 = generate_qr_base64(url, 'share')
 
         return jsonify({
             'status': 'success',
@@ -608,7 +614,7 @@ HTML_TEMPLATE = r"""
     <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.5.4/socket.io.js"></script>
     <style>
         :root {
-            --bg: #05050a;
+            --bg: #04040b;
             --cyan: #00f3ff;
             --pink: #ff007f;
             --green: #00ff66;
@@ -627,31 +633,44 @@ HTML_TEMPLATE = r"""
             justify-content: center;
             align-items: center;
             min-height: 100vh;
-            background-image:
-                radial-gradient(circle at center, rgba(157, 0, 255, 0.14) 0%, transparent 60%),
-                linear-gradient(rgba(0, 243, 255, 0.05) 1px, transparent 1px),
-                linear-gradient(90deg, rgba(0, 243, 255, 0.05) 1px, transparent 1px);
-            background-size: 100% 100%, 40px 40px, 40px 40px;
-            animation: gridMove 20s linear infinite;
+            overflow-x: hidden;
+            background: radial-gradient(circle at 50% 45%, #0c0a24 0%, #050510 55%, #020206 100%);
         }
-        @keyframes gridMove {
-            0% { background-position: center, 0px 0px, 0px 0px; }
-            100% { background-position: center, 40px 40px, 40px 40px; }
+
+        /* LIVE NEURON / ATOMIC NETWORK BACKGROUND */
+        #neuron-bg {
+            position: fixed;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 0;
+            pointer-events: none;
+        }
+
+        .app-layer {
+            position: relative;
+            z-index: 2;
+            width: 100%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            flex-direction: column;
         }
 
         .box {
-            background: linear-gradient(145deg, rgba(15,15,25,0.96), rgba(6,6,16,0.96));
+            background: linear-gradient(145deg, rgba(12,14,28,0.88), rgba(5,6,16,0.92));
+            backdrop-filter: blur(10px);
             padding: 18px;
             border-radius: 15px;
-            border: 1px solid rgba(255,255,255,0.07);
-            box-shadow: 0 10px 35px rgba(0,0,0,0.7);
+            border: 1px solid rgba(255,255,255,0.09);
+            box-shadow: 0 10px 35px rgba(0,0,0,0.72);
             position: relative;
         }
-        .box-cyan { border-top: 3px solid var(--cyan); box-shadow: 0 -4px 20px rgba(0,243,255,0.18); }
-        .box-pink { border-top: 3px solid var(--pink); box-shadow: 0 -4px 20px rgba(255,0,127,0.18); }
-        .box-orange { border-top: 3px solid var(--orange); box-shadow: 0 -4px 20px rgba(255,102,0,0.18); }
-        .box-purple { border-top: 3px solid var(--purple); box-shadow: 0 -4px 20px rgba(157,0,255,0.18); overflow: hidden; }
-        .box-green { border-top: 3px solid var(--green); box-shadow: 0 -4px 20px rgba(0,255,102,0.18); }
+        .box-cyan { border-top: 3px solid var(--cyan); box-shadow: 0 -4px 22px rgba(0,243,255,0.2); }
+        .box-pink { border-top: 3px solid var(--pink); box-shadow: 0 -4px 22px rgba(255,0,127,0.2); }
+        .box-orange { border-top: 3px solid var(--orange); box-shadow: 0 -4px 22px rgba(255,102,0,0.2); }
+        .box-purple { border-top: 3px solid var(--purple); box-shadow: 0 -4px 22px rgba(157,0,255,0.2); overflow: hidden; }
+        .box-green { border-top: 3px solid var(--green); box-shadow: 0 -4px 22px rgba(0,255,102,0.2); }
 
         .radar-scan-line {
             position: absolute; top: 0; left: 0; width: 100%; height: 3px;
@@ -661,9 +680,9 @@ HTML_TEMPLATE = r"""
         }
         @keyframes scanRadar { 0% { top: -10%; opacity: 0; } 10% { opacity: 1; } 90% { opacity: 1; } 100% { top: 110%; opacity: 0; } }
 
-        .grid-container { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; max-width: 960px; width: 100%; position: relative; z-index: 1; align-items: start; }
+        .grid-container { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; max-width: 960px; width: 100%; position: relative; z-index: 2; align-items: start; }
         h2 { margin-bottom: 12px; font-size: 1rem; text-transform: uppercase; letter-spacing: 1px; text-shadow: 0 0 10px currentColor; position: relative; z-index: 2; }
-        .pin-display { font-size: 2.4rem; letter-spacing: 12px; text-align: center; font-weight: 900; color: var(--text); text-shadow: 0 0 18px currentColor; margin: 4px 0; }
+        .pin-display { font-size: 2.5rem; letter-spacing: 12px; text-align: center; font-weight: 900; color: var(--text); text-shadow: 0 0 18px currentColor; margin: 6px 0; }
 
         .btn {
             background: linear-gradient(45deg, var(--purple), var(--pink));
@@ -682,19 +701,48 @@ HTML_TEMPLATE = r"""
         .btn-down { background: var(--green); box-shadow: 0 0 10px rgba(0,255,102,0.4); }
         .btn-action:hover { background: #fff; color: #000; box-shadow: 0 0 12px #fff; transform: scale(1.04); }
 
-        .home-container { display: flex; gap: 45px; justify-content: center; align-items: center; flex-wrap: wrap; }
+        /* FRONT PAGE HERO WITH NEURON GLOW */
+        .home-wrap {
+            display: flex; flex-direction: column; align-items: center; gap: 36px; text-align: center;
+        }
+        .hero-brand {
+            font-size: 1.9rem; font-weight: 900; letter-spacing: 4px; text-transform: uppercase;
+            background: linear-gradient(90deg, var(--cyan), #b388ff, var(--pink));
+            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+            filter: drop-shadow(0 0 16px rgba(0, 243, 255, 0.35));
+        }
+        .home-container { display: flex; gap: 50px; justify-content: center; align-items: center; flex-wrap: wrap; }
         .big-circle {
-            width: 240px; height: 240px; border-radius: 50%;
+            width: 245px; height: 245px; border-radius: 50%;
             display: flex; flex-direction: column; justify-content: center; align-items: center;
-            cursor: pointer; transition: 0.4s; background: rgba(10,10,15,0.85);
-            border: 4px solid rgba(255,255,255,0.1); box-shadow: 0 0 30px rgba(0,0,0,0.5); backdrop-filter: blur(5px);
+            cursor: pointer; transition: 0.35s;
+            background: rgba(8, 11, 24, 0.72);
+            border: 3px solid rgba(255,255,255,0.14);
+            box-shadow: 0 0 35px rgba(0,0,0,0.65), inset 0 0 25px rgba(0,243,255,0.06);
+            backdrop-filter: blur(8px);
         }
         .big-circle h1 { font-size: 4.5rem; margin-bottom: 8px; text-shadow: 0 0 20px currentColor; }
-        .big-circle h2 { font-size: 1.65rem; font-weight: 900; text-shadow: 0 0 10px currentColor; color: #fff; }
-        .circle-receive:hover { border-color: var(--cyan); box-shadow: 0 0 45px var(--cyan); transform: scale(1.05); }
+        .big-circle h2 { font-size: 1.65rem; font-weight: 900; text-shadow: 0 0 10px currentColor; color: #fff; margin-bottom: 0; }
+        .circle-receive:hover { border-color: var(--cyan); box-shadow: 0 0 50px var(--cyan), inset 0 0 25px rgba(0,243,255,0.2); transform: scale(1.06); }
         .circle-receive:hover h2 { color: var(--cyan); }
-        .circle-send:hover { border-color: var(--orange); box-shadow: 0 0 45px var(--orange); transform: scale(1.05); }
+        .circle-send:hover { border-color: var(--orange); box-shadow: 0 0 50px var(--orange), inset 0 0 25px rgba(255,102,0,0.2); transform: scale(1.06); }
         .circle-send:hover h2 { color: var(--orange); }
+
+        /* HIGH-CONTRAST WHITE QR CARD FOR INSTANT SCAN */
+        .qr-white-frame {
+            display: inline-block;
+            background: #ffffff;
+            padding: 12px;
+            border-radius: 16px;
+            border: 3px solid var(--cyan);
+            box-shadow: 0 0 28px rgba(0, 243, 255, 0.45);
+        }
+        .qr-white-frame img {
+            display: block;
+            width: 215px;
+            height: 215px;
+            border-radius: 6px;
+        }
 
         .switch-row {
             display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
@@ -739,14 +787,9 @@ HTML_TEMPLATE = r"""
         }
 
         .privacy-hint {
-            margin-top: 10px;
-            padding: 8px 10px;
-            border-radius: 9px;
-            background: rgba(157, 0, 255, 0.12);
-            border: 1px solid rgba(157, 0, 255, 0.35);
-            color: #d8b4fe;
-            font-size: 0.76rem;
-            text-align: center;
+            margin-top: 10px; padding: 8px 10px; border-radius: 9px;
+            background: rgba(157, 0, 255, 0.12); border: 1px solid rgba(157, 0, 255, 0.35);
+            color: #d8b4fe; font-size: 0.76rem; text-align: center;
         }
 
         .frame-tray {
@@ -828,31 +871,41 @@ HTML_TEMPLATE = r"""
 </head>
 <body>
 
+    <!-- INTERACTIVE NEURON / ATOMIC CONNECTION CANVAS -->
+    <canvas id="neuron-bg"></canvas>
+
+    <div class="app-layer">
     {% if mode == 'laptop' %}
 
-    <div id="home-view" class="home-container">
-        <div class="big-circle circle-receive" onclick="openReceive()">
-            <h1 style="color:var(--cyan);">📥</h1>
-            <h2>RECEIVE</h2>
-        </div>
-        <div class="big-circle circle-send" onclick="openSend()">
-            <h1 style="color:var(--orange);">📤</h1>
-            <h2>SEND</h2>
+    <div id="home-view" class="home-wrap">
+        <div class="hero-brand">⚛️ NEON CLOUD VAULT ⚛️</div>
+        <div class="home-container">
+            <div class="big-circle circle-receive" onclick="openReceive()">
+                <h1 style="color:var(--cyan);">📥</h1>
+                <h2>RECEIVE</h2>
+            </div>
+            <div class="big-circle circle-send" onclick="openSend()">
+                <h1 style="color:var(--orange);">📤</h1>
+                <h2>SEND</h2>
+            </div>
         </div>
     </div>
 
-    <!-- ================= RECEIVE VIEW (UNCHANGED) ================= -->
+    <!-- ================= RECEIVE VIEW (FIXED INSTANT-SCAN HIGH CONTRAST QR) ================= -->
     <div id="receive-view" style="display:none; width:100%; max-width:1020px;">
         <button class="btn-action" style="background:#444; color:#fff; margin-bottom: 14px;" onclick="goHome()">🔙 MAIN MENU</button>
         <div class="grid-container">
-            <div class="box box-cyan">
+            <div class="box box-cyan" style="text-align:center;">
                 <h2 style="color:var(--cyan); text-align:center;">SCAN TO SEND FILES TO LAPTOP</h2>
                 <div class="pin-display" id="receive-pin" style="color:var(--cyan);">****</div>
-                <div style="text-align:center; margin-top:12px;">
-                    <img id="qr-receive-img" src="" width="185" style="border-radius:10px; box-shadow:0 0 20px var(--cyan);">
-                    <div style="display:flex; gap:10px; justify-content:center; margin-top:14px;">
+                <div style="margin-top:12px;">
+                    <div class="qr-white-frame">
+                        <img id="qr-receive-img" src="" alt="Receive QR Code">
+                    </div>
+                    <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-top:16px;">
                         <button class="btn-action btn-down" onclick="downloadQR('qr-receive-img', 'Receive')">⬇️ SAVE</button>
                         <button class="btn-action btn-view" onclick="shareQR('qr-receive-img')">🔗 SHARE</button>
+                        <button class="btn-action" style="background:var(--purple); color:#fff;" onclick="copyReceiveLink()">📋 COPY LINK</button>
                     </div>
                 </div>
             </div>
@@ -891,19 +944,16 @@ HTML_TEMPLATE = r"""
             <div class="box box-orange" id="send-creator-box">
                 <h2 id="send-header-title" style="color:var(--orange); text-align:center;">📤 SEND VIA QR</h2>
 
-                <!-- 1. ONE-TIME vs PERMANENT -->
                 <div class="switch-row">
                     <button class="mode-btn active-temp" id="btn-mode-temp" onclick="setShareMode('temp')">⏱️ ONE-TIME (PIN)</button>
                     <button class="mode-btn" id="btn-mode-perm" onclick="setShareMode('permanent')">♾️ PERMANENT QR</button>
                 </div>
 
-                <!-- 2. FILE vs LINK (ONE AT A TIME) -->
                 <div class="switch-row">
                     <button class="tab-btn active-tab" id="tab-file" onclick="setContentType('file')">📁 FILE</button>
                     <button class="tab-btn" id="tab-link" onclick="setContentType('link')">🔗 LINK</button>
                 </div>
 
-                <!-- PANEL A: FILE DROP -->
                 <div id="panel-file">
                     <input type="file" id="share-input" multiple style="display:none;" onchange="handleSendFilesPicked(this.files)">
                     <div class="drop-zone" id="send-drop-zone" onclick="document.getElementById('share-input').click()">
@@ -913,7 +963,6 @@ HTML_TEMPLATE = r"""
                     </div>
                 </div>
 
-                <!-- PANEL B: LINK PASTE -->
                 <div id="panel-link" style="display:none;">
                     <div class="link-box-wrap">
                         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:7px;">
@@ -924,7 +973,6 @@ HTML_TEMPLATE = r"""
                     </div>
                 </div>
 
-                <!-- PRO PERMANENT OPTIONS (ONLY IN PERMANENT MODE) -->
                 <div id="perm-pro-options" style="display:none;">
                     <div class="pro-opts-row">
                         <span class="chip-toggle" id="chip-lock" onclick="toggleProOption('lock')">🔒 Password Lock</span>
@@ -936,7 +984,6 @@ HTML_TEMPLATE = r"""
                     </div>
                 </div>
 
-                <!-- GENERATE BUTTON -->
                 <button class="btn" id="generate-qr-btn" onclick="uploadToPhone()" style="background: linear-gradient(45deg, var(--orange), var(--pink));">
                     🚀 GENERATE ONE-TIME QR
                 </button>
@@ -945,7 +992,6 @@ HTML_TEMPLATE = r"""
                     🔒 Private Mode: Generated QR is never listed anywhere. Save/Download it right after creation!
                 </div>
 
-                <!-- PROGRESS -->
                 <div id="processing-state" style="display:none; text-align:center;">
                     <div class="blinking-text">⏳ UPLOADING TO VAULT...</div>
                     <div id="laptop-progress" class="progress-circle">
@@ -969,13 +1015,10 @@ HTML_TEMPLATE = r"""
                         <div class="pin-display" id="send-pin" style="color:var(--orange);">****</div>
                     </div>
 
-                    <!-- 30 FRAMES SCROLLABLE TRAY -->
                     <div class="frame-tray" id="frame-tray"></div>
 
-                    <!-- COMPACT CANVAS PREVIEW (HD ON DOWNLOAD) -->
                     <canvas id="styled-qr-canvas" width="600" height="600"></canvas>
 
-                    <!-- OPTIONAL TEXT + CUSTOM CENTER LOGO CONTROLS -->
                     <input type="file" id="center-logo-input" accept="image/*" style="display:none;" onchange="handleCenterLogoPicked(this.files[0])">
                     <div class="studio-mini-bar">
                         <button type="button" class="opt-toggle-btn" id="opt-text-btn" onclick="toggleOptionalText()">✏️ Text (Optional)</button>
@@ -987,7 +1030,6 @@ HTML_TEMPLATE = r"""
                         <input type="text" id="qr-caption-input" class="neon-input" style="text-align:center; padding:6px 10px; font-size:0.82rem;" placeholder="Optional text on QR" maxlength="26" oninput="redrawStyledQR()">
                     </div>
 
-                    <!-- SAVE / SHARE / COPY -->
                     <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-top:8px;">
                         <button class="btn-action btn-down" onclick="downloadStyledQR()">⬇️ SAVE HD</button>
                         <button class="btn-action btn-view" onclick="shareStyledQR()">🔗 SHARE</button>
@@ -1008,6 +1050,7 @@ HTML_TEMPLATE = r"""
         let activeQRFrame = 'gift';
         let activeQRUrl = '';
         let activeQRMode = 'temp';
+        let receiveShareUrl = '';
 
         const proState = { lock: false, unwrap: false, redirect: false };
 
@@ -1068,7 +1111,6 @@ HTML_TEMPLATE = r"""
             document.getElementById('home-view').style.display = 'flex';
             document.getElementById('receive-view').style.display = 'none';
             document.getElementById('send-view').style.display = 'none';
-            // Clear current QR from screen on exit for privacy
             activeQRImage = null;
             activeQRUrl = '';
             document.getElementById('qr-share-section').style.display = 'none';
@@ -1081,8 +1123,15 @@ HTML_TEMPLATE = r"""
             fetch('/api/qr/receive?reset=1').then(r => r.json()).then(data => {
                 document.getElementById('receive-pin').innerText = data.pin;
                 document.getElementById('qr-receive-img').src = data.qr;
+                receiveShareUrl = data.url;
             });
             fetchReceivedFiles();
+        }
+
+        function copyReceiveLink() {
+            if (receiveShareUrl) {
+                navigator.clipboard.writeText(receiveShareUrl).then(() => alert("Receive Link Copied! 📋"));
+            }
         }
 
         function openSend() {
@@ -1887,7 +1936,6 @@ HTML_TEMPLATE = r"""
             if (activeQRUrl) navigator.clipboard.writeText(activeQRUrl).then(() => alert("Link Copied! 📋"));
         }
 
-        // RECEIVE HELPERS (UNCHANGED)
         function downloadQR(imgId, typeName) {
             const a = document.createElement('a'); a.href = document.getElementById(imgId).src;
             a.download = `Vault_${typeName}_QR.png`; a.click();
@@ -1897,7 +1945,7 @@ HTML_TEMPLATE = r"""
                 const res = await fetch(document.getElementById(imgId).src);
                 const file = new File([await res.blob()], "Vault_QR.png", { type: "image/png" });
                 if (navigator.share) await navigator.share({ title: 'Vault QR', files: [file] });
-                else alert("Sharing not supported on this browser.");
+                else copyReceiveLink();
             } catch (err) {}
         }
         window.fetchReceivedFiles = function() {
@@ -1927,13 +1975,13 @@ HTML_TEMPLATE = r"""
     </script>
 
     {% elif mode == 'phone_auth' %}
-    <!-- ================= PHONE LOGIN / PIN PAGE (UNCHANGED) ================= -->
+    <!-- ================= PHONE LOGIN / PIN PAGE ================= -->
     <style>
         .phone-container { width: 100%; max-width: 420px; margin: 20px auto; position: relative; z-index:2; }
         .pin-input { font-size: 2rem; width: 180px; text-align: center; background: #111; color: var(--cyan); border: 2px solid var(--cyan); border-radius: 8px; padding: 10px; margin: 20px 0; outline: none; }
-        .swipe-container { width: 100%; background: #222; border-radius: 50px; height: 60px; position: relative; margin-top: 20px; border: 2px solid var(--cyan); display: none; }
-        .swipe-slider { width: 60px; height: 60px; background: linear-gradient(45deg, var(--cyan), var(--purple)); border-radius: 50px; position: absolute; left: 0; top: 0; display: flex; align-items: center; justify-content: center; cursor: pointer; z-index: 2; font-size: 1.5rem; }
-        .swipe-text { position: absolute; width: 100%; line-height: 60px; color: #fff; font-weight: bold; z-index: 1; pointer-events: none; text-align: center; }
+        .swipe-container { width: 100%; background: #1b1b2c; border-radius: 50px; height: 60px; position: relative; margin-top: 18px; border: 2px solid var(--cyan); display: none; touch-action: none; }
+        .swipe-slider { width: 58px; height: 56px; background: linear-gradient(45deg, var(--cyan), var(--purple)); border-radius: 50px; position: absolute; left: 0; top: 0; display: flex; align-items: center; justify-content: center; cursor: pointer; z-index: 2; font-size: 1.5rem; user-select: none; }
+        .swipe-text { position: absolute; width: 100%; line-height: 56px; color: #fff; font-weight: bold; z-index: 1; pointer-events: none; text-align: center; }
     </style>
     <div style="text-align:center; width:100%;">
         <div id="step-1" class="phone-container box box-cyan">
@@ -1958,6 +2006,7 @@ HTML_TEMPLATE = r"""
                         <div class="swipe-text" id="swipe-text">SWIPE TO SEND >>></div>
                         <div class="swipe-slider" id="slider">🚀</div>
                     </div>
+                    <button id="tap-send-btn" class="btn" style="display:none; margin-top:12px; background:linear-gradient(45deg, var(--cyan), var(--purple));" onclick="triggerUploadNow()">🚀 TAP TO SEND NOW</button>
                 </div>
                 <div id="progress-container" class="progress-circle" style="display:none;">
                     <div class="progress-circle-inner" id="progress-text">0%</div>
@@ -1990,20 +2039,31 @@ HTML_TEMPLATE = r"""
             });
         }
         if (actionType === 'receive') {
-            let slider = document.getElementById('slider'), swipeBox = document.getElementById('swipe-box'), isDragging = false, startX = 0;
+            let slider = document.getElementById('slider'), swipeBox = document.getElementById('swipe-box'), tapBtn = document.getElementById('tap-send-btn');
+            let isDragging = false, startX = 0;
+
             window.filesSelected = function() {
                 let files = document.getElementById('file-input').files;
-                if (files.length) { document.getElementById('selection-text').innerText = `${files.length} File(s) Selected`; swipeBox.style.display = 'block'; slider.style.left = '0px'; }
+                if (files.length) {
+                    document.getElementById('selection-text').innerText = `${files.length} File(s) Selected`;
+                    swipeBox.style.display = 'block';
+                    tapBtn.style.display = 'block';
+                    slider.style.left = '0px';
+                }
             };
-            slider.addEventListener('touchstart', e => { isDragging = true; startX = e.touches[0].clientX; });
+
+            slider.addEventListener('touchstart', e => { isDragging = true; startX = e.touches[0].clientX; }, { passive: false });
             slider.addEventListener('touchmove', e => {
                 if (!isDragging) return;
-                let move = e.touches[0].clientX - startX, maxMove = swipeBox.clientWidth - slider.clientWidth;
+                e.preventDefault();
+                let move = e.touches[0].clientX - startX, maxMove = swipeBox.clientWidth - slider.clientWidth - 4;
                 if (move > 0 && move <= maxMove) slider.style.left = move + 'px';
-                if (move >= maxMove - 10) { isDragging = false; triggerUpload(); }
-            });
+                if (move >= maxMove - 12) { isDragging = false; triggerUploadNow(); }
+            }, { passive: false });
             slider.addEventListener('touchend', () => { if (isDragging) { slider.style.left = '0px'; isDragging = false; } });
-            function triggerUpload() {
+
+            window.triggerUploadNow = function() {
+                if (!document.getElementById('file-input').files.length) return;
                 document.getElementById('upload-ui').style.display = 'none';
                 document.getElementById('progress-container').style.display = 'flex';
                 let fd = new FormData(), files = document.getElementById('file-input').files;
@@ -2019,12 +2079,21 @@ HTML_TEMPLATE = r"""
                 xhr.onload = () => {
                     alert(xhr.status === 200 ? "Files Sent Successfully! 🚀" : "Upload Failed");
                     document.getElementById('progress-container').style.display = 'none';
+                    document.getElementById('progress-text').innerText = "0%";
                     document.getElementById('upload-ui').style.display = 'block';
-                    document.getElementById('file-input').value = ""; swipeBox.style.display = 'none';
+                    document.getElementById('file-input').value = "";
+                    document.getElementById('selection-text').innerText = "";
+                    swipeBox.style.display = 'none';
+                    tapBtn.style.display = 'none';
                     socket.emit('notify_upload');
                 };
+                xhr.onerror = () => {
+                    alert("Network Error!");
+                    document.getElementById('progress-container').style.display = 'none';
+                    document.getElementById('upload-ui').style.display = 'block';
+                };
                 xhr.send(fd);
-            }
+            };
         }
         window.fetchSharedFiles = function() {
             fetch('/api/list_shared').then(r => r.json()).then(data => {
@@ -2162,6 +2231,180 @@ HTML_TEMPLATE = r"""
         <p style="color:#aaa; margin-top:6px; font-size:0.9rem;">This QR vault does not exist.</p>
     </div>
     {% endif %}
+    </div>
+
+    <!-- ================= INTERACTIVE NEURON / ATOMIC CONNECTION ENGINE ================= -->
+    <script>
+        (function initNeuronBackground() {
+            const canvas = document.getElementById('neuron-bg');
+            if (!canvas) return;
+            const ctx = canvas.getContext('2d');
+
+            let W = canvas.width = window.innerWidth;
+            let H = canvas.height = window.innerHeight;
+            const colors = ['#00f3ff', '#9d00ff', '#ff007f', '#00ff66'];
+            const mouse = { x: null, y: null, radius: 185 };
+
+            function getNodeCount() {
+                return W < 700 ? 42 : 85;
+            }
+
+            let nodes = [];
+            function createNodes() {
+                const count = getNodeCount();
+                nodes = [];
+                for (let i = 0; i < count; i++) {
+                    const col = colors[i % colors.length];
+                    nodes.push({
+                        x: Math.random() * W,
+                        y: Math.random() * H,
+                        vx: (Math.random() - 0.5) * 0.85,
+                        vy: (Math.random() - 0.5) * 0.85,
+                        r: Math.random() * 2.4 + 2.2,
+                        color: col,
+                        phase: Math.random() * Math.PI * 2
+                    });
+                }
+            }
+
+            window.addEventListener('resize', () => {
+                W = canvas.width = window.innerWidth;
+                H = canvas.height = window.innerHeight;
+                createNodes();
+            });
+
+            window.addEventListener('mousemove', e => {
+                mouse.x = e.clientX;
+                mouse.y = e.clientY;
+            });
+            window.addEventListener('mouseleave', () => {
+                mouse.x = null;
+                mouse.y = null;
+            });
+            window.addEventListener('touchmove', e => {
+                if (e.touches && e.touches.length) {
+                    mouse.x = e.touches[0].clientX;
+                    mouse.y = e.touches[0].clientY;
+                }
+            }, { passive: true });
+            window.addEventListener('touchend', () => {
+                mouse.x = null;
+                mouse.y = null;
+            });
+
+            createNodes();
+
+            let tick = 0;
+            function animate() {
+                tick += 0.025;
+                ctx.clearRect(0, 0, W, H);
+
+                const connectDist = W < 700 ? 115 : 155;
+
+                // Update atom positions
+                for (let i = 0; i < nodes.length; i++) {
+                    const n = nodes[i];
+                    n.x += n.vx;
+                    n.y += n.vy;
+
+                    if (n.x < 0 || n.x > W) n.vx *= -1;
+                    if (n.y < 0 || n.y > H) n.vy *= -1;
+
+                    // Gentle magnetic drift toward cursor
+                    if (mouse.x !== null) {
+                        const dx = mouse.x - n.x;
+                        const dy = mouse.y - n.y;
+                        const dist = Math.hypot(dx, dy);
+                        if (dist > 30 && dist < mouse.radius) {
+                            n.x += (dx / dist) * 0.35;
+                            n.y += (dy / dist) * 0.35;
+                        }
+                    }
+                }
+
+                // Draw synaptic / atomic bonds between nearby atoms
+                for (let i = 0; i < nodes.length; i++) {
+                    const a = nodes[i];
+                    for (let j = i + 1; j < nodes.length; j++) {
+                        const b = nodes[j];
+                        const dx = a.x - b.x;
+                        const dy = a.y - b.y;
+                        const dist = Math.hypot(dx, dy);
+
+                        if (dist < connectDist) {
+                            const alpha = (1 - dist / connectDist) * 0.55;
+                            const grad = ctx.createLinearGradient(a.x, a.y, b.x, b.y);
+                            grad.addColorStop(0, a.color);
+                            grad.addColorStop(1, b.color);
+
+                            ctx.save();
+                            ctx.globalAlpha = alpha;
+                            ctx.strokeStyle = grad;
+                            ctx.lineWidth = 1.25;
+                            ctx.beginPath();
+                            ctx.moveTo(a.x, a.y);
+                            ctx.lineTo(b.x, b.y);
+                            ctx.stroke();
+                            ctx.restore();
+                        }
+                    }
+
+                    // Connect nearby atoms directly to cursor
+                    if (mouse.x !== null) {
+                        const md = Math.hypot(a.x - mouse.x, a.y - mouse.y);
+                        if (md < mouse.radius) {
+                            const alpha = (1 - md / mouse.radius) * 0.75;
+                            ctx.save();
+                            ctx.globalAlpha = alpha;
+                            ctx.strokeStyle = '#00f3ff';
+                            ctx.lineWidth = 1.4;
+                            ctx.beginPath();
+                            ctx.moveTo(a.x, a.y);
+                            ctx.lineTo(mouse.x, mouse.y);
+                            ctx.stroke();
+                            ctx.restore();
+                        }
+                    }
+                }
+
+                // Draw glowing atoms (orbital halo + bright nucleus)
+                for (let i = 0; i < nodes.length; i++) {
+                    const n = nodes[i];
+                    const pulse = 1 + Math.sin(tick * 2 + n.phase) * 0.25;
+
+                    // Outer atomic orbit halo
+                    ctx.save();
+                    ctx.globalAlpha = 0.22;
+                    ctx.strokeStyle = n.color;
+                    ctx.lineWidth = 1;
+                    ctx.beginPath();
+                    ctx.arc(n.x, n.y, n.r * 3.1 * pulse, 0, Math.PI * 2);
+                    ctx.stroke();
+                    ctx.restore();
+
+                    // Glowing core nucleus
+                    ctx.save();
+                    ctx.shadowColor = n.color;
+                    ctx.shadowBlur = 14;
+                    ctx.fillStyle = n.color;
+                    ctx.beginPath();
+                    ctx.arc(n.x, n.y, n.r * pulse, 0, Math.PI * 2);
+                    ctx.fill();
+
+                    // Bright white hot-center
+                    ctx.fillStyle = '#ffffff';
+                    ctx.beginPath();
+                    ctx.arc(n.x, n.y, n.r * 0.45, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.restore();
+                }
+
+                requestAnimationFrame(animate);
+            }
+
+            animate();
+        })();
+    </script>
 </body>
 </html>
 """
