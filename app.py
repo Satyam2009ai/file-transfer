@@ -22,7 +22,7 @@ import qrcode
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'neon-ultimate-vault-pro-v9-neuron')
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'neon-ultimate-vault-pro-v10-pinshield')
 app.config['MAX_CONTENT_LENGTH'] = 1000 * 1024 * 1024  # 1GB Max
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
 
@@ -81,6 +81,9 @@ def get_base_url():
     proto = request.headers.get('X-Forwarded-Proto', request.scheme).split(',')[0].strip()
     host = request.headers.get('X-Forwarded-Host', request.host).split(',')[0].strip()
     return f"{proto}://{host}".rstrip('/')
+
+def get_client_ip():
+    return request.headers.get('X-Forwarded-For', request.remote_addr or 'unknown').split(',')[0].strip()
 
 # ================= STORAGE ABSTRACTION (WRITE + DIRECT ID READ ONLY — NO LISTING) =================
 def db_save_vault(vault):
@@ -184,7 +187,7 @@ def verify_password(pw, stored_hash):
     actual = hashlib.sha256((salt + pw).encode('utf-8')).hexdigest()
     return secrets.compare_digest(actual, expected)
 
-# --- SESSION & PIN VARIABLES ---
+# --- SESSION, PIN & BRUTE-FORCE PROTECTION ---
 SESSION_TOKEN = str(uuid.uuid4().hex)[:10]
 
 # RECEIVE VARIABLES (Phone -> Laptop)
@@ -198,6 +201,7 @@ TEMP_SHARE_LINKS = []
 TEMP_SHARE_TIMESTAMP = 0
 
 CONNECTED_DEVICES = {}
+PIN_FAIL_TRACKER = {}  # { (ip, action): {'count': int, 'blocked_until': float} }
 
 # ================= BACKGROUND THREAD (SELF-DESTRUCT FOR TEMP ONLY) =================
 def auto_destruct_worker():
@@ -274,8 +278,6 @@ def add_header(response):
 
 def generate_qr_base64(url, action='share'):
     """High-contrast dark-on-white QR with full quiet zone for instant camera scan."""
-    # Receive doesn't use a center logo -> ERROR_CORRECT_M gives larger, super-easy-to-scan blocks
-    # Send uses optional center logo -> ERROR_CORRECT_H gives 30% error recovery
     ec = qrcode.constants.ERROR_CORRECT_M if action == 'receive' else qrcode.constants.ERROR_CORRECT_H
     qr = qrcode.QRCode(
         version=None,
@@ -335,7 +337,6 @@ def permanent_vault_view(vault_id):
     if not vault:
         return render_template_string(HTML_TEMPLATE, mode='vault_not_found'), 404
 
-    # 1. Password Check
     if vault.get('password_hash'):
         unlocked_key = f"unlocked_{vault_id}"
         error_msg = ''
@@ -354,7 +355,6 @@ def permanent_vault_view(vault_id):
                 error_msg=error_msg
             )
 
-    # 2. Smart Direct-Redirect Mode
     links = vault.get('links') or []
     files = vault.get('files') or []
     if vault.get('direct_redirect') and len(links) == 1 and not files and not vault.get('unwrap_anim'):
@@ -380,13 +380,46 @@ def verify_pin():
     data = request.json or {}
     action = data.get('action')
     pin = str(data.get('pin', '')).strip()
+    now = time.time()
+    key = (get_client_ip(), action)
 
-    if action == 'receive' and pin and pin == RECEIVE_PIN:
-        return jsonify({'status': 'success'})
-    elif action == 'share' and pin and pin == SEND_PIN:
+    rec = PIN_FAIL_TRACKER.get(key, {'count': 0, 'blocked_until': 0})
+    if now < rec['blocked_until']:
+        wait_sec = int(rec['blocked_until'] - now) + 1
+        return jsonify({'status': 'locked', 'msg': f'Too many wrong attempts! Wait {wait_sec}s.'}), 429
+
+    valid = (action == 'receive' and pin and secrets.compare_digest(pin, RECEIVE_PIN)) or \
+            (action == 'share' and pin and secrets.compare_digest(pin, SEND_PIN))
+
+    if valid:
+        PIN_FAIL_TRACKER.pop(key, None)
         return jsonify({'status': 'success'})
 
-    return jsonify({'status': 'error'})
+    rec['count'] += 1
+    if rec['count'] >= 5:
+        rec['blocked_until'] = now + 30
+        rec['count'] = 0
+        PIN_FAIL_TRACKER[key] = rec
+        # Notify laptop (no PIN leaked!) that someone failed 5 times
+        socketio.emit('pin_security_alert', {'action': action})
+        return jsonify({'status': 'locked', 'msg': 'Blocked for 30s due to 5 wrong PIN attempts.'}), 429
+
+    PIN_FAIL_TRACKER[key] = rec
+    left = 5 - rec['count']
+    return jsonify({'status': 'error', 'msg': f'Incorrect PIN! ({left} attempts left)'})
+
+@app.route('/api/refresh_pin/<action>', methods=['POST'])
+def refresh_pin(action):
+    """Instantly rotates PIN without deleting current files (if someone peeked)."""
+    global RECEIVE_PIN, SEND_PIN
+    new_pin = str(random.randint(1000, 9999))
+    if action == 'receive':
+        RECEIVE_PIN = new_pin
+    elif action == 'share':
+        SEND_PIN = new_pin
+    else:
+        return jsonify({'status': 'error'}), 400
+    return jsonify({'status': 'success', 'pin': new_pin})
 
 @app.route('/api/qr/<action>')
 def get_qr(action):
@@ -437,7 +470,6 @@ def get_perm_file(vault_id, filename):
 
 @app.route('/api/upload', methods=['POST'])
 def handle_upload():
-    # PHONE -> LAPTOP (Receive)
     try:
         files = request.files.getlist('files')
         if not files or files[0].filename == '':
@@ -469,7 +501,6 @@ def handle_upload():
 
 @app.route('/api/share_to_phone', methods=['POST'])
 def share_to_phone():
-    # LAPTOP -> PHONE (Zero-History Privacy)
     try:
         global SEND_PIN, TEMP_SHARE_LINKS, TEMP_SHARE_TIMESTAMP
 
@@ -490,7 +521,6 @@ def share_to_phone():
 
         base_url = get_base_url()
 
-        # -------- PERMANENT QR MODE (PRIVATE UNGUESSABLE ID, ZERO HISTORY) --------
         if share_mode == 'permanent':
             vault_id = secrets.token_urlsafe(12)
             saved_files = []
@@ -535,7 +565,6 @@ def share_to_phone():
                 'qr': qr_b64
             })
 
-        # -------- ONE-TIME TEMP MODE --------
         for filepath in list(FILES_FOR_PHONE.keys()):
             if os.path.exists(filepath):
                 try:
@@ -637,7 +666,6 @@ HTML_TEMPLATE = r"""
             background: radial-gradient(circle at 50% 45%, #0c0a24 0%, #050510 55%, #020206 100%);
         }
 
-        /* LIVE NEURON / ATOMIC NETWORK BACKGROUND */
         #neuron-bg {
             position: fixed;
             inset: 0;
@@ -682,7 +710,69 @@ HTML_TEMPLATE = r"""
 
         .grid-container { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; max-width: 960px; width: 100%; position: relative; z-index: 2; align-items: start; }
         h2 { margin-bottom: 12px; font-size: 1rem; text-transform: uppercase; letter-spacing: 1px; text-shadow: 0 0 10px currentColor; position: relative; z-index: 2; }
-        .pin-display { font-size: 2.5rem; letter-spacing: 12px; text-align: center; font-weight: 900; color: var(--text); text-shadow: 0 0 18px currentColor; margin: 6px 0; }
+
+        /* PIN PRIVACY BAR (EYE TOGGLE + SILENT COPY + INSTANT REGENERATE) */
+        .pin-privacy-bar {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+            background: rgba(0, 0, 0, 0.55);
+            border: 1.5px solid rgba(255, 255, 255, 0.14);
+            border-radius: 14px;
+            padding: 8px 14px;
+            margin: 6px auto 4px;
+        }
+        .pin-display {
+            font-size: 2.15rem;
+            letter-spacing: 10px;
+            padding-left: 10px;
+            text-align: center;
+            font-weight: 900;
+            color: var(--text);
+            text-shadow: 0 0 16px currentColor;
+            user-select: none;
+            min-width: 145px;
+        }
+        .pin-controls {
+            display: flex;
+            gap: 6px;
+            align-items: center;
+        }
+        .pin-icon-btn {
+            width: 36px;
+            height: 36px;
+            border-radius: 10px;
+            border: 1px solid rgba(255,255,255,0.18);
+            background: rgba(255,255,255,0.07);
+            color: #fff;
+            font-size: 1.05rem;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            transition: 0.2s;
+        }
+        .pin-icon-btn:hover {
+            background: rgba(0, 243, 255, 0.2);
+            border-color: var(--cyan);
+            transform: scale(1.08);
+        }
+        .pin-icon-btn.active-eye {
+            background: rgba(0, 255, 102, 0.22);
+            border-color: var(--green);
+            box-shadow: 0 0 12px rgba(0, 255, 102, 0.35);
+        }
+        .pin-hint {
+            font-size: 0.74rem;
+            color: #9ca3af;
+            margin-bottom: 10px;
+            min-height: 16px;
+        }
+        .pin-hint.alert-warn {
+            color: #ff4d6d;
+            font-weight: 800;
+        }
 
         .btn {
             background: linear-gradient(45deg, var(--purple), var(--pink));
@@ -701,10 +791,7 @@ HTML_TEMPLATE = r"""
         .btn-down { background: var(--green); box-shadow: 0 0 10px rgba(0,255,102,0.4); }
         .btn-action:hover { background: #fff; color: #000; box-shadow: 0 0 12px #fff; transform: scale(1.04); }
 
-        /* FRONT PAGE HERO WITH NEURON GLOW */
-        .home-wrap {
-            display: flex; flex-direction: column; align-items: center; gap: 36px; text-align: center;
-        }
+        .home-wrap { display: flex; flex-direction: column; align-items: center; gap: 36px; text-align: center; }
         .hero-brand {
             font-size: 1.9rem; font-weight: 900; letter-spacing: 4px; text-transform: uppercase;
             background: linear-gradient(90deg, var(--cyan), #b388ff, var(--pink));
@@ -728,7 +815,6 @@ HTML_TEMPLATE = r"""
         .circle-send:hover { border-color: var(--orange); box-shadow: 0 0 50px var(--orange), inset 0 0 25px rgba(255,102,0,0.2); transform: scale(1.06); }
         .circle-send:hover h2 { color: var(--orange); }
 
-        /* HIGH-CONTRAST WHITE QR CARD FOR INSTANT SCAN */
         .qr-white-frame {
             display: inline-block;
             background: #ffffff;
@@ -737,12 +823,7 @@ HTML_TEMPLATE = r"""
             border: 3px solid var(--cyan);
             box-shadow: 0 0 28px rgba(0, 243, 255, 0.45);
         }
-        .qr-white-frame img {
-            display: block;
-            width: 215px;
-            height: 215px;
-            border-radius: 6px;
-        }
+        .qr-white-frame img { display: block; width: 215px; height: 215px; border-radius: 6px; }
 
         .switch-row {
             display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
@@ -817,9 +898,7 @@ HTML_TEMPLATE = r"""
             display: block; margin: 8px auto;
         }
 
-        .studio-mini-bar {
-            display: flex; align-items: center; justify-content: center; gap: 7px; flex-wrap: wrap; margin: 7px 0;
-        }
+        .studio-mini-bar { display: flex; align-items: center; justify-content: center; gap: 7px; flex-wrap: wrap; margin: 7px 0; }
         .opt-toggle-btn {
             background: rgba(255,255,255,0.06); border: 1px dashed rgba(255,255,255,0.24);
             color: #bbb; font-size: 0.73rem; font-weight: 700; padding: 5px 10px;
@@ -871,7 +950,6 @@ HTML_TEMPLATE = r"""
 </head>
 <body>
 
-    <!-- INTERACTIVE NEURON / ATOMIC CONNECTION CANVAS -->
     <canvas id="neuron-bg"></canvas>
 
     <div class="app-layer">
@@ -891,14 +969,24 @@ HTML_TEMPLATE = r"""
         </div>
     </div>
 
-    <!-- ================= RECEIVE VIEW (FIXED INSTANT-SCAN HIGH CONTRAST QR) ================= -->
+    <!-- ================= RECEIVE VIEW (EYE-PRIVACY PIN + INSTANT-SCAN QR) ================= -->
     <div id="receive-view" style="display:none; width:100%; max-width:1020px;">
         <button class="btn-action" style="background:#444; color:#fff; margin-bottom: 14px;" onclick="goHome()">🔙 MAIN MENU</button>
         <div class="grid-container">
             <div class="box box-cyan" style="text-align:center;">
                 <h2 style="color:var(--cyan); text-align:center;">SCAN TO SEND FILES TO LAPTOP</h2>
-                <div class="pin-display" id="receive-pin" style="color:var(--cyan);">****</div>
-                <div style="margin-top:12px;">
+
+                <div class="pin-privacy-bar">
+                    <div class="pin-display" id="receive-pin" style="color:var(--cyan);">••••</div>
+                    <div class="pin-controls">
+                        <button type="button" class="pin-icon-btn" id="eye-receive-btn" title="Show/Hide PIN (Auto-hides in 5s)" onclick="togglePinVisibility('receive')">👁️</button>
+                        <button type="button" class="pin-icon-btn" title="Copy PIN silently" onclick="copyPin('receive')">📋</button>
+                        <button type="button" class="pin-icon-btn" title="Generate New PIN" onclick="refreshPin('receive')">🔄</button>
+                    </div>
+                </div>
+                <div id="receive-pin-hint" class="pin-hint">🔒 PIN hidden — tap 👁️ to view (auto-hides in 5s)</div>
+
+                <div style="margin-top:8px;">
                     <div class="qr-white-frame">
                         <img id="qr-receive-img" src="" alt="Receive QR Code">
                     </div>
@@ -940,7 +1028,6 @@ HTML_TEMPLATE = r"""
         </div>
 
         <div class="grid-container">
-            <!-- LEFT: COMPACT CREATOR (NO HISTORY LIST) -->
             <div class="box box-orange" id="send-creator-box">
                 <h2 id="send-header-title" style="color:var(--orange); text-align:center;">📤 SEND VIA QR</h2>
 
@@ -1000,7 +1087,6 @@ HTML_TEMPLATE = r"""
                 </div>
             </div>
 
-            <!-- RIGHT: COMPACT 30-FRAME QR STUDIO + CUSTOM LOGO -->
             <div class="box box-cyan" id="qr-studio-box" style="text-align:center;">
                 <h2 style="color:var(--cyan);">🎨 QR STUDIO (30 FRAMES)</h2>
 
@@ -1011,8 +1097,17 @@ HTML_TEMPLATE = r"""
                 <div id="qr-share-section" style="display:none;">
                     <div id="qr-mode-badge-wrap" style="margin-bottom:4px; display:flex; gap:5px; justify-content:center; flex-wrap:wrap;"></div>
 
+                    <!-- EYE-PRIVACY PIN FOR ONE-TIME SEND -->
                     <div id="pin-wrapper" style="display:none;">
-                        <div class="pin-display" id="send-pin" style="color:var(--orange);">****</div>
+                        <div class="pin-privacy-bar">
+                            <div class="pin-display" id="send-pin" style="color:var(--orange);">••••</div>
+                            <div class="pin-controls">
+                                <button type="button" class="pin-icon-btn" id="eye-send-btn" title="Show/Hide PIN (Auto-hides in 5s)" onclick="togglePinVisibility('send')">👁️</button>
+                                <button type="button" class="pin-icon-btn" title="Copy PIN silently" onclick="copyPin('send')">📋</button>
+                                <button type="button" class="pin-icon-btn" title="Generate New PIN" onclick="refreshPin('send')">🔄</button>
+                            </div>
+                        </div>
+                        <div id="send-pin-hint" class="pin-hint">🔒 PIN hidden — tap 👁️ to view (auto-hides in 5s)</div>
                     </div>
 
                     <div class="frame-tray" id="frame-tray"></div>
@@ -1051,6 +1146,103 @@ HTML_TEMPLATE = r"""
         let activeQRUrl = '';
         let activeQRMode = 'temp';
         let receiveShareUrl = '';
+
+        // ============== PIN PRIVACY SHIELD STATE ==============
+        const pinStore = { receive: '', send: '' };
+        const pinVisible = { receive: false, send: false };
+        const pinIntervals = { receive: null, send: null };
+
+        function hidePin(type, customHint) {
+            if (pinIntervals[type]) {
+                clearInterval(pinIntervals[type]);
+                pinIntervals[type] = null;
+            }
+            pinVisible[type] = false;
+            const disp = document.getElementById(type === 'receive' ? 'receive-pin' : 'send-pin');
+            const eyeBtn = document.getElementById(type === 'receive' ? 'eye-receive-btn' : 'eye-send-btn');
+            const hint = document.getElementById(type === 'receive' ? 'receive-pin-hint' : 'send-pin-hint');
+            if (disp) disp.innerText = '••••';
+            if (eyeBtn) {
+                eyeBtn.innerText = '👁️';
+                eyeBtn.classList.remove('active-eye');
+            }
+            if (hint) {
+                hint.classList.remove('alert-warn');
+                hint.innerText = customHint || '🔒 PIN hidden — tap 👁️ to view (auto-hides in 5s)';
+            }
+        }
+
+        function togglePinVisibility(type) {
+            if (!pinStore[type]) return;
+            if (pinVisible[type]) {
+                hidePin(type);
+                return;
+            }
+            pinVisible[type] = true;
+            const disp = document.getElementById(type === 'receive' ? 'receive-pin' : 'send-pin');
+            const eyeBtn = document.getElementById(type === 'receive' ? 'eye-receive-btn' : 'eye-send-btn');
+            const hint = document.getElementById(type === 'receive' ? 'receive-pin-hint' : 'send-pin-hint');
+
+            disp.innerText = pinStore[type];
+            eyeBtn.innerText = '🙈';
+            eyeBtn.classList.add('active-eye');
+
+            let secsLeft = 5;
+            hint.classList.remove('alert-warn');
+            hint.innerText = `👁️ Visible — auto-hiding in ${secsLeft}s`;
+
+            if (pinIntervals[type]) clearInterval(pinIntervals[type]);
+            pinIntervals[type] = setInterval(() => {
+                secsLeft--;
+                if (secsLeft <= 0) {
+                    hidePin(type);
+                } else {
+                    hint.innerText = `👁️ Visible — auto-hiding in ${secsLeft}s`;
+                }
+            }, 1000);
+        }
+
+        function copyPin(type) {
+            if (!pinStore[type]) return;
+            navigator.clipboard.writeText(pinStore[type]).then(() => {
+                const hint = document.getElementById(type === 'receive' ? 'receive-pin-hint' : 'send-pin-hint');
+                if (hint) {
+                    hint.classList.remove('alert-warn');
+                    hint.innerText = '✅ PIN copied silently (still hidden on screen)';
+                    setTimeout(() => {
+                        if (!pinVisible[type]) hint.innerText = '🔒 PIN hidden — tap 👁️ to view (auto-hides in 5s)';
+                    }, 2500);
+                }
+            });
+        }
+
+        function refreshPin(type) {
+            const action = type === 'receive' ? 'receive' : 'share';
+            fetch(`/api/refresh_pin/${action}`, { method: 'POST' })
+            .then(r => r.json())
+            .then(data => {
+                if (data.status === 'success') {
+                    pinStore[type] = data.pin;
+                    hidePin(type, '✨ New PIN generated & hidden! Old PIN is now invalid.');
+                }
+            });
+        }
+
+        // Auto-hide PIN immediately if user switches tab or leaves window
+        window.addEventListener('blur', () => { hidePin('receive'); hidePin('send'); });
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) { hidePin('receive'); hidePin('send'); }
+        });
+
+        socket.on('pin_security_alert', data => {
+            const type = data.action === 'receive' ? 'receive' : 'send';
+            hidePin(type);
+            const hint = document.getElementById(type === 'receive' ? 'receive-pin-hint' : 'send-pin-hint');
+            if (hint) {
+                hint.classList.add('alert-warn');
+                hint.innerText = '⚠️ 5 wrong PIN tries blocked! Tap 🔄 to generate a fresh PIN.';
+            }
+        });
 
         const proState = { lock: false, unwrap: false, redirect: false };
 
@@ -1108,6 +1300,8 @@ HTML_TEMPLATE = r"""
         }
 
         function goHome() {
+            hidePin('receive');
+            hidePin('send');
             document.getElementById('home-view').style.display = 'flex';
             document.getElementById('receive-view').style.display = 'none';
             document.getElementById('send-view').style.display = 'none';
@@ -1120,8 +1314,10 @@ HTML_TEMPLATE = r"""
         function openReceive() {
             document.getElementById('home-view').style.display = 'none';
             document.getElementById('receive-view').style.display = 'block';
+            hidePin('receive');
             fetch('/api/qr/receive?reset=1').then(r => r.json()).then(data => {
-                document.getElementById('receive-pin').innerText = data.pin;
+                pinStore.receive = data.pin;
+                hidePin('receive');
                 document.getElementById('qr-receive-img').src = data.qr;
                 receiveShareUrl = data.url;
             });
@@ -1338,7 +1534,8 @@ HTML_TEMPLATE = r"""
             } else {
                 badgeWrap.innerHTML = '<span class="badge badge-temp">⏱️ ONE-TIME (60s)</span>';
                 pinWrap.style.display = 'block';
-                document.getElementById('send-pin').innerText = data.pin;
+                pinStore.send = data.pin;
+                hidePin('send');
             }
 
             const img = new Image();
@@ -1975,10 +2172,19 @@ HTML_TEMPLATE = r"""
     </script>
 
     {% elif mode == 'phone_auth' %}
-    <!-- ================= PHONE LOGIN / PIN PAGE ================= -->
+    <!-- ================= PHONE LOGIN / PIN PAGE (MASKED PIN INPUT + EYE TOGGLE) ================= -->
     <style>
         .phone-container { width: 100%; max-width: 420px; margin: 20px auto; position: relative; z-index:2; }
-        .pin-input { font-size: 2rem; width: 180px; text-align: center; background: #111; color: var(--cyan); border: 2px solid var(--cyan); border-radius: 8px; padding: 10px; margin: 20px 0; outline: none; }
+        .phone-pin-wrap { position: relative; display: inline-block; margin: 20px 0; }
+        .pin-input {
+            font-size: 2rem; width: 215px; text-align: center; letter-spacing: 8px;
+            background: #111; color: var(--cyan); border: 2px solid var(--cyan);
+            border-radius: 10px; padding: 10px 44px 10px 16px; outline: none;
+        }
+        .phone-eye-btn {
+            position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+            background: transparent; border: none; font-size: 1.3rem; cursor: pointer; color: #fff;
+        }
         .swipe-container { width: 100%; background: #1b1b2c; border-radius: 50px; height: 60px; position: relative; margin-top: 18px; border: 2px solid var(--cyan); display: none; touch-action: none; }
         .swipe-slider { width: 58px; height: 56px; background: linear-gradient(45deg, var(--cyan), var(--purple)); border-radius: 50px; position: absolute; left: 0; top: 0; display: flex; align-items: center; justify-content: center; cursor: pointer; z-index: 2; font-size: 1.5rem; user-select: none; }
         .swipe-text { position: absolute; width: 100%; line-height: 56px; color: #fff; font-weight: bold; z-index: 1; pointer-events: none; text-align: center; }
@@ -1986,8 +2192,12 @@ HTML_TEMPLATE = r"""
     <div style="text-align:center; width:100%;">
         <div id="step-1" class="phone-container box box-cyan">
             <h1 style="color:var(--cyan);">CYBER VAULT</h1>
-            <p style="color:#aaa; font-size:0.9rem; margin-top:10px;">Enter the PIN shown on the Laptop</p>
-            <input type="number" id="pin-input" class="pin-input" placeholder="****">
+            <p style="color:#aaa; font-size:0.9rem; margin-top:10px;">Tap 👁️ on Laptop to peek PIN & enter below</p>
+            <div class="phone-pin-wrap">
+                <input type="password" inputmode="numeric" maxlength="4" pattern="[0-9]*" id="pin-input" class="pin-input" placeholder="••••" autocomplete="off" oninput="this.value=this.value.replace(/[^0-9]/g,'')" onkeydown="if(event.key==='Enter') verifyPin()">
+                <button type="button" class="phone-eye-btn" id="phone-eye-btn" onclick="togglePhonePin()">👁️</button>
+            </div>
+            <p id="pin-error-msg" style="color:#ff4d6d; font-size:0.85rem; font-weight:bold; margin-bottom:10px; min-height:18px;"></p>
             <button class="btn" onclick="verifyPin()">UNLOCK SYSTEM</button>
         </div>
 
@@ -2028,16 +2238,34 @@ HTML_TEMPLATE = r"""
         const socket = io();
         const actionType = "{{ phone_action }}";
         function escapeHtml(str) { return String(str).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+
+        function togglePhonePin() {
+            const inp = document.getElementById('pin-input');
+            const btn = document.getElementById('phone-eye-btn');
+            if (inp.type === 'password') { inp.type = 'text'; btn.innerText = '🙈'; }
+            else { inp.type = 'password'; btn.innerText = '👁️'; }
+        }
+
         function verifyPin() {
-            fetch('/api/verify_pin', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({pin: document.getElementById('pin-input').value, action: actionType}) })
+            const errEl = document.getElementById('pin-error-msg');
+            errEl.innerText = '';
+            fetch('/api/verify_pin', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({pin: document.getElementById('pin-input').value, action: actionType})
+            })
             .then(r => r.json()).then(d => {
                 if (d.status === 'success') {
                     document.getElementById('step-1').style.display = 'none';
                     document.getElementById('step-2').style.display = 'block';
                     if (actionType === 'share') fetchSharedFiles();
-                } else alert("INCORRECT PIN OR EXPIRED.");
+                } else {
+                    errEl.innerText = d.msg || "INCORRECT PIN OR EXPIRED.";
+                    document.getElementById('pin-input').value = '';
+                }
             });
         }
+
         if (actionType === 'receive') {
             let slider = document.getElementById('slider'), swipeBox = document.getElementById('swipe-box'), tapBtn = document.getElementById('tap-send-btn');
             let isDragging = false, startX = 0;
@@ -2245,23 +2473,20 @@ HTML_TEMPLATE = r"""
             const colors = ['#00f3ff', '#9d00ff', '#ff007f', '#00ff66'];
             const mouse = { x: null, y: null, radius: 185 };
 
-            function getNodeCount() {
-                return W < 700 ? 42 : 85;
-            }
+            function getNodeCount() { return W < 700 ? 42 : 85; }
 
             let nodes = [];
             function createNodes() {
                 const count = getNodeCount();
                 nodes = [];
                 for (let i = 0; i < count; i++) {
-                    const col = colors[i % colors.length];
                     nodes.push({
                         x: Math.random() * W,
                         y: Math.random() * H,
                         vx: (Math.random() - 0.5) * 0.85,
                         vy: (Math.random() - 0.5) * 0.85,
                         r: Math.random() * 2.4 + 2.2,
-                        color: col,
+                        color: colors[i % colors.length],
                         phase: Math.random() * Math.PI * 2
                     });
                 }
@@ -2272,25 +2497,12 @@ HTML_TEMPLATE = r"""
                 H = canvas.height = window.innerHeight;
                 createNodes();
             });
-
-            window.addEventListener('mousemove', e => {
-                mouse.x = e.clientX;
-                mouse.y = e.clientY;
-            });
-            window.addEventListener('mouseleave', () => {
-                mouse.x = null;
-                mouse.y = null;
-            });
+            window.addEventListener('mousemove', e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+            window.addEventListener('mouseleave', () => { mouse.x = null; mouse.y = null; });
             window.addEventListener('touchmove', e => {
-                if (e.touches && e.touches.length) {
-                    mouse.x = e.touches[0].clientX;
-                    mouse.y = e.touches[0].clientY;
-                }
+                if (e.touches && e.touches.length) { mouse.x = e.touches[0].clientX; mouse.y = e.touches[0].clientY; }
             }, { passive: true });
-            window.addEventListener('touchend', () => {
-                mouse.x = null;
-                mouse.y = null;
-            });
+            window.addEventListener('touchend', () => { mouse.x = null; mouse.y = null; });
 
             createNodes();
 
@@ -2301,19 +2513,15 @@ HTML_TEMPLATE = r"""
 
                 const connectDist = W < 700 ? 115 : 155;
 
-                // Update atom positions
                 for (let i = 0; i < nodes.length; i++) {
                     const n = nodes[i];
                     n.x += n.vx;
                     n.y += n.vy;
-
                     if (n.x < 0 || n.x > W) n.vx *= -1;
                     if (n.y < 0 || n.y > H) n.vy *= -1;
 
-                    // Gentle magnetic drift toward cursor
                     if (mouse.x !== null) {
-                        const dx = mouse.x - n.x;
-                        const dy = mouse.y - n.y;
+                        const dx = mouse.x - n.x, dy = mouse.y - n.y;
                         const dist = Math.hypot(dx, dy);
                         if (dist > 30 && dist < mouse.radius) {
                             n.x += (dx / dist) * 0.35;
@@ -2322,80 +2530,55 @@ HTML_TEMPLATE = r"""
                     }
                 }
 
-                // Draw synaptic / atomic bonds between nearby atoms
                 for (let i = 0; i < nodes.length; i++) {
                     const a = nodes[i];
                     for (let j = i + 1; j < nodes.length; j++) {
                         const b = nodes[j];
-                        const dx = a.x - b.x;
-                        const dy = a.y - b.y;
-                        const dist = Math.hypot(dx, dy);
-
+                        const dist = Math.hypot(a.x - b.x, a.y - b.y);
                         if (dist < connectDist) {
                             const alpha = (1 - dist / connectDist) * 0.55;
                             const grad = ctx.createLinearGradient(a.x, a.y, b.x, b.y);
                             grad.addColorStop(0, a.color);
                             grad.addColorStop(1, b.color);
-
                             ctx.save();
                             ctx.globalAlpha = alpha;
                             ctx.strokeStyle = grad;
                             ctx.lineWidth = 1.25;
-                            ctx.beginPath();
-                            ctx.moveTo(a.x, a.y);
-                            ctx.lineTo(b.x, b.y);
-                            ctx.stroke();
+                            ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
                             ctx.restore();
                         }
                     }
-
-                    // Connect nearby atoms directly to cursor
                     if (mouse.x !== null) {
                         const md = Math.hypot(a.x - mouse.x, a.y - mouse.y);
                         if (md < mouse.radius) {
-                            const alpha = (1 - md / mouse.radius) * 0.75;
                             ctx.save();
-                            ctx.globalAlpha = alpha;
+                            ctx.globalAlpha = (1 - md / mouse.radius) * 0.75;
                             ctx.strokeStyle = '#00f3ff';
                             ctx.lineWidth = 1.4;
-                            ctx.beginPath();
-                            ctx.moveTo(a.x, a.y);
-                            ctx.lineTo(mouse.x, mouse.y);
-                            ctx.stroke();
+                            ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(mouse.x, mouse.y); ctx.stroke();
                             ctx.restore();
                         }
                     }
                 }
 
-                // Draw glowing atoms (orbital halo + bright nucleus)
                 for (let i = 0; i < nodes.length; i++) {
                     const n = nodes[i];
                     const pulse = 1 + Math.sin(tick * 2 + n.phase) * 0.25;
 
-                    // Outer atomic orbit halo
                     ctx.save();
                     ctx.globalAlpha = 0.22;
                     ctx.strokeStyle = n.color;
                     ctx.lineWidth = 1;
-                    ctx.beginPath();
-                    ctx.arc(n.x, n.y, n.r * 3.1 * pulse, 0, Math.PI * 2);
-                    ctx.stroke();
+                    ctx.beginPath(); ctx.arc(n.x, n.y, n.r * 3.1 * pulse, 0, Math.PI * 2); ctx.stroke();
                     ctx.restore();
 
-                    // Glowing core nucleus
                     ctx.save();
                     ctx.shadowColor = n.color;
                     ctx.shadowBlur = 14;
                     ctx.fillStyle = n.color;
-                    ctx.beginPath();
-                    ctx.arc(n.x, n.y, n.r * pulse, 0, Math.PI * 2);
-                    ctx.fill();
-
-                    // Bright white hot-center
+                    ctx.beginPath(); ctx.arc(n.x, n.y, n.r * pulse, 0, Math.PI * 2); ctx.fill();
                     ctx.fillStyle = '#ffffff';
-                    ctx.beginPath();
-                    ctx.arc(n.x, n.y, n.r * 0.45, 0, Math.PI * 2);
-                    ctx.fill();
+                    ctx.beginPath(); ctx.arc(n.x, n.y, n.r * 0.45, 0, Math.PI * 2); ctx.fill();
                     ctx.restore();
                 }
 
@@ -2407,8 +2590,3 @@ HTML_TEMPLATE = r"""
     </script>
 </body>
 </html>
-"""
-
-if __name__ == '__main__':
-    port = int(os.environ.get("PORT", 5000))
-    socketio.run(app, host='0.0.0.0', port=port, debug=False)
